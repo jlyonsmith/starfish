@@ -1,8 +1,10 @@
 //! Drives the real `starfishd` binary the way an agent and the admin tool do.
 //!
-//! These tests need a PostgreSQL database, named by `STARFISH_TEST_DATABASE_URL`.
-//! They skip when it is unset. **The database is dropped and recreated**, so
-//! point the variable at one kept for testing:
+//! The database is named by `STARFISH_TEST_DATABASE_URL`. When it is unset the
+//! test runs against a SQLite file in the temporary directory, so a plain
+//! `cargo test` covers the controller end to end with nothing installed.
+//! **The database is dropped and recreated**, so point the variable at one
+//! kept for testing:
 //!
 //! ```text
 //! STARFISH_TEST_DATABASE_URL=postgresql://postgres@localhost:5432/starfish_test \
@@ -34,10 +36,17 @@ type Agent = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// once, so two tests each starting a controller would fight over the lock.
 #[tokio::test]
 async fn controller_serves_agents_and_admin_commands() {
-    let Some(database_url) = std::env::var("STARFISH_TEST_DATABASE_URL").ok() else {
-        eprintln!("skipping: STARFISH_TEST_DATABASE_URL is not set");
-        return;
+    // Set only for the SQLite fallback, which this test owns and removes.
+    let scratch_db = std::env::var("STARFISH_TEST_DATABASE_URL")
+        .is_err()
+        .then(|| std::env::temp_dir().join(format!("starfish-test-{}.db", std::process::id())));
+
+    let database_url = match &scratch_db {
+        Some(path) => format!("sqlite://{}", path.display()),
+        None => std::env::var("STARFISH_TEST_DATABASE_URL").unwrap(),
     };
+
+    eprintln!("testing against {database_url}");
 
     let (agent_key, mut db) = seed(&database_url).await;
 
@@ -48,6 +57,10 @@ async fn controller_serves_agents_and_admin_commands() {
 
     let _ = controller.kill();
     let _ = controller.wait();
+
+    if let Some(path) = scratch_db {
+        let _ = std::fs::remove_file(path);
+    }
 
     result.unwrap();
 }
@@ -222,6 +235,14 @@ async fn seed(database_url: &str) -> (AgentKey, toasty::Db) {
 
     drop(reset);
 
+    // For SQLite, `reset_db` deleted the file. Recreating it the way the
+    // binaries do keeps it mode 0600, which the controller insists on.
+    starfish_db::connection_url(
+        &url::Url::parse(database_url).expect("an unparseable database URL"),
+        None,
+    )
+    .expect("unable to prepare the test database");
+
     let mut db = toasty::Db::builder()
         .models(toasty::models!(starfish_db::*))
         .connect(database_url)
@@ -305,7 +326,7 @@ fn start(database_url: &str, socket: &std::path::Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_starfishd"))
         .arg("--config")
         .arg(&config)
-        .arg("--sql-server")
+        .arg("--database")
         .arg(database_url)
         .arg("--listen")
         .arg(format!("127.0.0.1:{PORT}"))

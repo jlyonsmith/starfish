@@ -37,7 +37,7 @@ impl Server {
     pub async fn run(&self) -> anyhow::Result<()> {
         let cancel = CancellationToken::new();
 
-        let (database_url, tls_warning) = self.config.database_url()?;
+        let (database_url, tls_warning) = self.config.connection()?;
 
         if let Some(warning) = tls_warning {
             log::warn!("{warning}");
@@ -46,7 +46,7 @@ impl Server {
         // Logged redacted: the URL may now be carrying a password read from a
         // file, and there is no reason for it to reach the log.
         log::info!(
-            "Connecting to SQL server {}",
+            "Connecting to database {}",
             starfish_db::redact(&database_url)
         );
 

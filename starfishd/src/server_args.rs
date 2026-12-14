@@ -19,11 +19,11 @@ pub struct ServerArgs {
     #[serde(skip)]
     pub config_path: PathBuf,
 
-    /// Address of the PostgreSQL server
-    #[arg(long)]
-    pub sql_server: Option<Url>,
+    /// Database URL: postgresql://host/db or sqlite:///path/to/starfish.db
+    #[arg(long = "database", alias = "sql-server")]
+    pub database_url: Option<Url>,
 
-    /// File holding the database password, mode 0600
+    /// File holding the PostgreSQL password, mode 0600
     #[arg(long)]
     pub password_file: Option<PathBuf>,
 

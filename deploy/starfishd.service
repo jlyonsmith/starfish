@@ -37,10 +37,18 @@ RestartSec=5
 RuntimeDirectory=starfishd
 RuntimeDirectoryMode=0755
 
+# Where a SQLite database lives, the one place the controller writes besides
+# its socket.  SQLite needs the directory as well as the file, for the journal
+# it creates beside it.  The leading `-` ignores the path on a PostgreSQL
+# installation, which never creates it.  Not StateDirectory=, which would reset
+# the directory's group to starfishd on every start and lock out the admin
+# group `starfish-admin` writes the database through.
+ReadWritePaths=-/var/lib/starfish
+
 # The agent's unit has to leave most of this off, because sudo starts the
 # privileged helper as a child of it and the helper needs to write /etc and
 # /home.  The controller has no such constraint: it reads a config file, talks
-# to PostgreSQL, and serves a socket.  So it gets the full treatment.
+# to its database, and serves a socket.  So it gets the full treatment.
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 ProtectSystem=strict

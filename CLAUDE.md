@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-`starfish` synchronizes user accounts from a PostgreSQL database onto Ubuntu hosts. A
+`starfish` synchronizes user accounts from a PostgreSQL or SQLite database onto Ubuntu hosts. A
 Rust 2024-edition Cargo workspace of six crates. `README.md` is the reference for
 deployment, configuration tables, and the security rationale — read it before changing
 anything to do with privileges, TLS, or database roles.
@@ -20,7 +20,8 @@ just build-macos                # release build, aarch64-apple-darwin, natively
 just build-linux-arm64          # release build, aarch64-unknown-linux-gnu, in Docker
 just build-linux-amd64          # release build, x86_64-unknown-linux-gnu, in Docker
 just build-all                  # all three
-just test                       # cargo test --workspace; needs nothing external
+just test                       # cargo test --workspace; needs nothing external,
+                                # and runs the controller end to end on SQLite
 cargo test -p <crate> <name>    # a single test by substring match
 just test-db                    # controller against PostgreSQL (see below)
 just test-ubuntu                # privileged helper against ubuntu:24.04 in Docker
@@ -30,9 +31,11 @@ just bundle                     # release archives into scratch/publish
 just publish                    # upload them to a draft GitHub release
 ```
 
-The three integration suites skip silently unless their environment variable is set
-(`STARFISH_TEST_DATABASE_URL`, `STARFISH_TEST_DOCKER`), which is what the `just` recipes
-supply. `just test-db` **drops and recreates** the database it is pointed at.
+The Docker and VM suites skip silently unless their environment variable is set
+(`STARFISH_TEST_DOCKER`), which is what the `just` recipes supply. The controller's
+`end_to_end` test does not skip: without `STARFISH_TEST_DATABASE_URL` it runs against a
+SQLite file in the temporary directory, which is why it is in plain `just test`.
+`just test-db` points it at PostgreSQL instead, and **drops and recreates** that database.
 
 The `build-` recipes produce release binaries for all three deployment targets under
 `target/<triple>/release`. `build-macos` is a plain native build, because cross compiling
@@ -56,12 +59,17 @@ and pushes to agents, and agents apply to hosts. Nothing flows back except repor
 
 ```
 starfish_admin ──writes──> PostgreSQL <──reads── starfishd ──ws/wss──> starfish_agent ──sudo──> starfish-sync
-       └────── refresh, over a Unix socket ─────────┘                    (unprivileged)         (root)
+       │                   or SQLite                 │                    (unprivileged)         (root)
+       └────── refresh, over a Unix socket ─────────┘
 ```
 
 - **`starfish_db`** — Toasty models (`User`, `SshKey`, `HostGroup`, `Host` and the
   `HostGroupUser` join table) plus the
-  connection helpers in `connect.rs` (password files, URL redaction, `sslmode` warnings).
+  connection helpers in `connect.rs` (password files, URL redaction, `sslmode` warnings,
+  and for SQLite the path rules and file mode check). Toasty picks the driver from the URL
+  scheme and both are always compiled in; `Backend::of` is Starfish's own reading of the
+  same scheme, for the checks that differ. The rusqlite driver bundles SQLite, so there
+  is now a second C build next to `ring`.
   The schema is *created*, not migrated: `push_schema` runs on first use and a model change
   afterwards needs the tables updated by hand. Its **`tabled` feature is off by default**,
   so `starfishd`, which prints no tables, never pulls `tabled` in; only `starfish_admin`
@@ -135,8 +143,9 @@ starfish_admin ──writes──> PostgreSQL <──reads── starfishd ─�
   stderr, which `starfish_agent::agent::run_helper` logs; `Missing` is what carries it up to
   the controller's log.
 - **Security groups have no table of their own.** They are a `text[]` column on
-  `host_group_users`, so a group is sent exactly while somebody is in it, and the set a host
-  is sent is the union across the host group's members (`Controller::host_config`). The
+  `host_group_users` (JSON text on SQLite, which Toasty handles; nothing queries inside
+  it), so a group is sent exactly while somebody is in it, and the set a host is sent is
+  the union across the host group's members (`Controller::host_config`). The
   cost is that emptying a group takes it out of the configuration rather than sending it
   empty, and the previous invariant means the agent then never revokes it — the stale
   membership stays on the host. Giving `host_groups` its own list of declared groups is the
@@ -171,6 +180,14 @@ starfish_admin ──writes──> PostgreSQL <──reads── starfishd ─�
   controller restart never sees a configuration numbered below what it already applied.
 - **The controller's database grants are `SELECT` plus `UPDATE` on three `hosts` columns**
   (`deploy/roles.sql`). Any new controller write breaks a least-privilege deployment.
+  SQLite has no roles, so there the controller and the admin group can write every table;
+  the README says so and recommends PostgreSQL where it matters. Do not let SQLite's
+  permissiveness hide a new controller write.
+- **A SQLite database file is a secret.** `hosts.agent_key` is every agent's credential.
+  `connect::secure_sqlite_file` creates a missing file mode 0600 and refuses one with any
+  "other" permission bit; group access is allowed because that is how `starfish-admin` and
+  the controller share it. `sqlite::memory:` and a `sqlite://name` URL (a host, not a path)
+  are refused.
 - **The agent's systemd sandbox cannot be tightened.** `ProtectHome=yes`,
   `ProtectSystem=strict` and `NoNewPrivileges=yes` each silently break account management
   because the helper inherits the unit's namespace; `just test-systemd` pins them off.
@@ -200,13 +217,23 @@ coverage either script has.
   `owner_password`, `controller_password`); an empty password leaves the role's existing one
   alone. Roles are created inside `DO` blocks that check `pg_roles` first. It still has to
   run *after* the schema exists, because `GRANT ... ON hosts` needs the table.
+- **SQLite lives in `/var/lib/starfish`**, which `install-controller.sh --sqlite` makes
+  `starfishd:<admin group>` mode 2770 (setgid, so an administrator's journal file keeps the
+  group), with the database 0660 inside it. The unit opens it with
+  `ReadWritePaths=-/var/lib/starfish` — not `StateDirectory=`, which would reset the group
+  to `starfishd` on every start. The path is fixed because the unit names it.
 - **`psql -c` does not interpolate `:variables`** — only file and stdin input does, which is
   why the installer feeds its SQL in on stdin rather than with `-c`.
 
 ### Configuration
 
 `starfishd` and `starfish_agent` both merge a TOML file and the command line with figment,
-**command line winning**, into `ServerConfig` / `AgentConfig`. Both use `single-instance`,
+**command line winning**, into `ServerConfig` / `AgentConfig`. The database is
+`database_url` / `--database`; the old `sql_server` / `--sql-server` (and `starfish-admin`'s
+`--postgres-server` / `STARFISH_SQL_SERVER`) are still read. `sql_server` is a separate
+field resolved in `ServerConfig::connection`, not a serde alias, because a file with one
+name and a command line with the other would be a duplicate-field error rather than the
+command line winning. Both use `single-instance`,
 so only one of each runs at a time — which is why the end-to-end suite is a single test.
 
 ## Versioning

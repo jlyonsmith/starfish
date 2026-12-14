@@ -7,7 +7,7 @@ Starfish is a system that allows you to easily synchronize users, SSH keys, secu
 ```mermaid
 flowchart LR
     admin["starfish_admin<br/>(CLI)"]
-    db[("PostgreSQL")]
+    db[("PostgreSQL<br/>or SQLite")]
     ctl["starfishd<br/>(controller)"]
     a1["starfish_agent<br/>(host)"]
     a2["starfish_agent<br/>(host)"]
@@ -24,7 +24,7 @@ flowchart LR
 - **`starfish_db`** holds the [Toasty](https://docs.rs/toasty) models that define
   the schema.
 - **`starfish_msg`** holds the wire protocol shared by everything else: the controller/agent messages, the admin socket messages, and the `AgentKey` type. Messages are MessagePack, encoded by field name so adding a field does not break a peer built against an older version.
-- **`starfishd`** is the controller. It connects to PostgreSQL, serves agents over a WebSocket, and listens on a Unix domain socket for administrative nudges. When an agent connects it is sent the configuration for its host.
+- **`starfishd`** is the controller. It connects to the database (PostgreSQL or SQLite), serves agents over a WebSocket, and listens on a Unix domain socket for administrative nudges. When an agent connects it is sent the configuration for its host.
 - **`starfish_agent`** runs on each Ubuntu host as an unprivileged service account. It connects to the controller, sends a heartbeat on a timer, and hands each configuration to the helper below. It never talks to the database and never changes the host itself.
 - **`starfish_sync`** is the small privileged helper the agent invokes through `sudo`. It is the only part that runs as root
 - **`starfish_admin`** is the CLI. It reads and writes the database directly and contacts the controller only to trigger a refresh.
@@ -44,7 +44,7 @@ cd "starfish-controller-$VERSION-$TUPLE"
 sudo ./install-controller.sh
 ```
 
-The script will ask for the PostgreSQL server details, TLS certificate and key, create a database if it is missing, apply the database schema, apply the necessary database roles, create a service account `starfishd`, and start the controller under `systemd`.
+The script will ask whether to use PostgreSQL or SQLite (`--sqlite` chooses SQLite without asking; see [Using SQLite](#using-sqlite) for what that gives up). For PostgreSQL it will ask for the server details, TLS certificate and key, create a database if it is missing, apply the database schema, apply the necessary database roles, create a service account `starfishd`, and start the controller under `systemd`.
 
 Passwords for the `starfish_owner` and `starfishd` roles will be automatically generated, and written to `/etc/starfish/owner.password` and `/etc/starfish/db.password` at mode `0600`. The script also asks about a TLS certificate to enable secure WebSockets, and the access group for the admin socket (which is optional).
 
@@ -97,11 +97,13 @@ A **host group** ties people to machines. Every **host** belongs to one host gro
 The format of the config file is:
 
 ```toml
-sql_server = "postgresql://starfish@db.example.com:5432/starfish"
+database_url = "postgresql://starfish@db.example.com:5432/starfish"
 listen = "0.0.0.0:9600"
 tls_cert = "/etc/starfish/server.crt"
 tls_key = "/etc/starfish/server.key"
 ```
+
+`database_url` is `postgresql://…` or `sqlite:///path/to/starfish.db`, and `--database` on the command line. It used to be `sql_server` and `--sql-server`, and both are still read; when both names are present, `database_url` wins.
 
 `starfishd` also uses a Unix socket to enable the `refresh` command to prompt connected agents to pick-up new configuration.  The socket is created mode `0600` for the owner and `0660` for `admin_socket_group` so administrators with their own accounts run `starfish-admin refresh` without having to `sudo`.
 
@@ -131,9 +133,9 @@ Then they can do operations using this URL:
 starfish-admin -p 'postgresql:///starfish?host=/var/run/postgresql' user list
 ```
 
-Set `STARFISH_SQL_SERVER` to that URL rather than retyping it. 
+Set `STARFISH_DATABASE_URL` to that URL rather than retyping it. (`STARFISH_SQL_SERVER` and `--postgres-server`, the old names, still work.)
 
-You can give administrators working from another machine need a password each instead if you need too. A password in the connection URL is visible in `ps` output to every user on the machine, and goes to\ shell history. All tools take `--password-file` instead, which must be mode `0600`. `starfish-admin` also reads `STARFISH_PASSWORD_FILE`, and takes the server URL from `STARFISH_SQL_SERVER`.
+You can give administrators working from another machine need a password each instead if you need too. A password in the connection URL is visible in `ps` output to every user on the machine, and goes to\ shell history. All tools take `--password-file` instead, which must be mode `0600`. `starfish-admin` also reads `STARFISH_PASSWORD_FILE`, and takes the database URL from `STARFISH_DATABASE_URL`.
 
 To set a password, do the following:
 
@@ -141,7 +143,7 @@ To set a password, do the following:
 install -m 0600 /dev/null /etc/starfish/db.password
 printf '%s' 'the password' > /etc/starfish/db.password
 
-starfishd --sql-server postgresql://starfishd@db.example.com/starfish \
+starfishd --database postgresql://starfishd@db.example.com/starfish \
     --password-file /etc/starfish/db.password
 ```
 
@@ -161,6 +163,33 @@ usermod -aG starfish-admins <USER>
 
 starfishd ... --admin-socket-group starfish-admins
 ```
+
+### Using SQLite
+
+For a single controller with no PostgreSQL server to hand, the database can be a SQLite file instead:
+
+```toml
+database_url = "sqlite:///var/lib/starfish/starfish.db"
+```
+
+Use three slashes for an absolute path. `sqlite://starfish.db`, with two, makes `starfish.db` the URL's host rather than its path, and is refused. `sqlite:starfish.db` is a path relative to the working directory. An in-memory database (`sqlite::memory:`) is refused, because the controller and `starfish-admin` are separate processes and would each see their own empty database. So is `--password-file`: SQLite has no passwords.
+
+`sudo ./install-controller.sh --sqlite` sets this up:
+
+- `/var/lib/starfish`, owned by `starfishd` and the admin socket group, mode `2770`. Setgid, so the journal SQLite creates beside the database while an administrator writes to it stays in that group and the controller can still open it.
+- `starfish.db` inside it, mode `0660` under the same owner and group.
+- `ReadWritePaths=-/var/lib/starfish` in `starfishd.service`, the one place the otherwise read-only (`ProtectSystem=strict`) controller can write.
+
+Administrators then need only membership of that group, and run `starfish-admin` on the controller's machine:
+
+```sh
+export STARFISH_DATABASE_URL=sqlite:///var/lib/starfish/starfish.db
+starfish-admin user list
+```
+
+Both tools create a missing database file mode `0600`, and refuse to open one that anyone outside its owner and group can reach, because the `hosts` table holds every agent's key.
+
+**What SQLite gives up** is the least-privilege split the PostgreSQL roles provide. On PostgreSQL the controller can read everything but write only three heartbeat columns, so a compromised controller cannot hand anybody an account. A SQLite file has no roles: the controller can write all of it, and so can every member of the admin group. That includes adding an SSH key or a sudoer to any host. Use PostgreSQL wherever that matters. There is no tool for moving a database between the two.
 
 What Starfish will change on a host is decided by a tag it writes into each
 account's `GECOS` field, `STARFISH-<id>`, where the id is the database's own
@@ -231,7 +260,7 @@ cargo build --release       # binaries land in target/release
 createdb starfish
 ```
 
-Then configure a system. `starfish-admin` talks to the database directly, so this works before the controller is running. These commands use its default connection, `postgresql://localhost:5432/starfish`; pass `-p` as a demonstration:
+Then configure a system. `starfish-admin` talks to the database directly, so this works before the controller is running. These commands use its default connection, `postgresql://localhost:5432/starfish`; pass `--database` (or `-p`) for another, such as `sqlite:///tmp/starfish.db` if you would rather not run PostgreSQL at all:
 
 ```sh
 starfish-admin init-db
@@ -254,7 +283,7 @@ starfish-admin host add --hostname web-1 --host-group web
 Now start the controller:
 
 ```sh
-starfishd --sql-server postgresql://localhost:5432/starfish
+starfishd --database postgresql://localhost:5432/starfish
 ```
 
 Then set `web-1` up, using the key printed by `host add`. The agent runs as a service account rather than as root.
@@ -286,14 +315,15 @@ starfish-admin refresh --hostname web-1    # just one
 Most of the test suite needs nothing external — `starfish_sync` is tested against a fake host, so the synchronization logic, the validation and the wire handling all run anywhere, including macOS.
 
 ```sh
-just test           # everything that needs nothing external
-just test-db        # the controller, against PostgreSQL
+just test           # everything that needs nothing external, including the
+                    # controller end to end against a temporary SQLite file
+just test-db        # the same controller test, against PostgreSQL
 just test-ubuntu    # the privileged helper, against Ubuntu in a container
 just test-systemd   # the agent under systemd, on an Ubuntu VM
 just test-all       # all of them
 ```
 
-**`test-db`** starts the real `starfishd` binary and drives it as both an agent and the admin tool. It **drops and recreates** the database you point it at, so use one kept for testing.
+**`test-db`** starts the real `starfishd` binary and drives it as both an agent and the admin tool. It **drops and recreates** the database you point it at, so use one kept for testing. Without `STARFISH_TEST_DATABASE_URL` the same test runs as part of `just test`, against a SQLite file in the temporary directory that it deletes afterwards.
 
 **`test-ubuntu`** runs `starfish-sync` as root inside `ubuntu:24.04`, which is the only way to test the half that actually changes a host: the unit tests use a fake, and macOS has no `useradd` or `getent`. It builds the image from `docker/Dockerfile.test`, installing the binaries and the real `deploy/starfish-sync.sudoers` exactly as the README describes, then checks against `getent`, `id` and `stat` that
 

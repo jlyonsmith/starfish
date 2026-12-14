@@ -6,6 +6,8 @@ mod commands;
 
 use admin_args::*;
 
+const DEFAULT_DATABASE_URL: &str = "postgresql://localhost:5432/starfish";
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Exits 0 for help and version, and 2 for a usage error, so a script running
@@ -18,8 +20,10 @@ async fn main() -> anyhow::Result<()> {
         return commands::refresh::run(&args.socket, hostname.as_deref()).await;
     }
 
-    let database_url =
-        starfish_db::connection_url(&args.postgres_server, args.password_file.as_deref())?;
+    let database_url = starfish_db::connection_url(
+        &configured_database(args.database_url.as_ref())?,
+        args.password_file.as_deref(),
+    )?;
 
     if let Some(warning) = starfish_db::tls_warning(&database_url) {
         eprintln!("warning: {warning}");
@@ -51,4 +55,20 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// The database to use: `--database` or `STARFISH_DATABASE_URL` if given, then
+/// the older `STARFISH_SQL_SERVER`, then a local PostgreSQL.
+///
+/// The fallback is done here rather than by clap, which reads only one
+/// environment variable per argument.
+fn configured_database(given: Option<&url::Url>) -> anyhow::Result<url::Url> {
+    if let Some(url) = given {
+        return Ok(url.clone());
+    }
+
+    let url =
+        std::env::var("STARFISH_SQL_SERVER").unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_string());
+
+    url::Url::parse(&url).with_context(|| format!("Unable to parse the database URL '{url}'"))
 }

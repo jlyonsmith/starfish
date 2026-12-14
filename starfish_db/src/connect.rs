@@ -4,10 +4,68 @@
 //! A URL passed as an argument shows up in `ps` output for every user on the
 //! machine, and in shell history. These helpers keep the password in a file
 //! that only its owner can read, and keep it out of the log once it is loaded.
+//!
+//! A SQLite database has no password, so for one the file itself is the
+//! secret: the `hosts` table holds the keys agents authenticate with. These
+//! helpers refuse a database file other users can read.
 
 use anyhow::{Context, bail};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use url::Url;
+
+/// Which database a URL points at, decided by its scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Postgres,
+    Sqlite,
+}
+
+impl Backend {
+    /// The backend a URL selects, or an error naming the schemes there are.
+    pub fn of(url: &Url) -> anyhow::Result<Self> {
+        match url.scheme() {
+            "postgresql" | "postgres" => Ok(Backend::Postgres),
+            "sqlite" => Ok(Backend::Sqlite),
+            other => bail!(
+                "Unsupported database URL scheme '{other}'; use postgresql://host/db or \
+                 sqlite:///path/to/starfish.db"
+            ),
+        }
+    }
+}
+
+/// The file a `sqlite:` URL names.
+///
+/// Mirrors how Toasty's driver reads the URL, which takes the path and nothing
+/// else. That makes `sqlite://starfish.db` — two slashes — a database at the
+/// empty path with a host of `starfish.db`, so a host is refused rather than
+/// letting that mistake through. `:memory:` is refused too: the controller and
+/// `starfish-admin` are separate processes and would each get their own empty
+/// database.
+pub fn sqlite_path(url: &Url) -> anyhow::Result<PathBuf> {
+    if url.host_str().is_some_and(|host| !host.is_empty()) {
+        bail!(
+            "The SQLite URL '{url}' has a host; use sqlite:///absolute/path or sqlite:relative/path"
+        );
+    }
+
+    let path = percent_encoding::percent_decode_str(url.path())
+        .decode_utf8_lossy()
+        .into_owned();
+
+    if path.is_empty() {
+        bail!("The SQLite URL '{url}' does not name a file");
+    }
+
+    if path == ":memory:" {
+        bail!(
+            "An in-memory SQLite database cannot be shared between the controller and \
+             starfish-admin; name a file instead"
+        );
+    }
+
+    Ok(PathBuf::from(path))
+}
 
 /// Hosts where an unencrypted connection never leaves the machine, so there is
 /// nothing for TLS to protect against.
@@ -22,7 +80,22 @@ const VERIFIED_SSL_MODES: [&str; 2] = ["verify-ca", "verify-full"];
 ///
 /// A password already in `url` is left alone, so an existing setup keeps
 /// working, but a file takes precedence over it.
+///
+/// For a SQLite URL this also makes sure the database file is private: it is
+/// created mode 0600 if it does not exist yet, and refused if anyone outside
+/// its owner and group can reach it. A password file is refused outright,
+/// since SQLite would silently ignore it.
 pub fn connection_url(url: &Url, password_file: Option<&Path>) -> anyhow::Result<Url> {
+    if Backend::of(url)? == Backend::Sqlite {
+        if password_file.is_some() {
+            bail!("A password file was given for a SQLite database, which has no password");
+        }
+
+        secure_sqlite_file(&sqlite_path(url)?)?;
+
+        return Ok(url.clone());
+    }
+
     let Some(path) = password_file else {
         return Ok(url.clone());
     };
@@ -62,6 +135,11 @@ pub fn redact(url: &Url) -> String {
 /// accepts plaintext and never checks who it is talking to. That is worth
 /// pointing out rather than leaving to be discovered.
 pub fn tls_warning(url: &Url) -> Option<String> {
+    // A SQLite database is a local file, with no connection to protect.
+    if Backend::of(url).ok()? != Backend::Postgres {
+        return None;
+    }
+
     let host = url.host_str()?;
 
     if LOCAL_HOSTS.contains(&host) {
@@ -83,6 +161,57 @@ pub fn tls_warning(url: &Url) -> Option<String> {
          Add ?sslmode=verify-full&sslrootcert=system to the URL, or sslrootcert=<path> for an \
          internal CA."
     ))
+}
+
+/// Creates the SQLite database file if it is missing, so it starts out mode
+/// 0600 rather than whatever the umask makes of SQLite's 0644, and refuses an
+/// existing one that other users can reach.
+///
+/// The group is allowed in, because a deployment where `starfish-admin` and
+/// the controller run as different users shares the file through a group.
+fn secure_sqlite_file(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        // `create_new` so an existing file is never truncated; losing the
+        // race to another process creating it just means checking theirs.
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Unable to create the SQLite database {}", path.display())
+                });
+            }
+        }
+
+        let mode = std::fs::metadata(path)
+            .with_context(|| format!("Unable to read the SQLite database {}", path.display()))?
+            .permissions()
+            .mode();
+
+        // The file holds every agent's key, so anyone who can read it can
+        // impersonate any host.
+        if mode & 0o007 != 0 {
+            bail!(
+                "The SQLite database {} is mode {:o}; other users must not be able to reach it \
+                 (chmod 660)",
+                path.display(),
+                mode & 0o777
+            );
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = path;
+
+    Ok(())
 }
 
 /// Reads a password from a file, insisting nobody else can read it.
@@ -237,6 +366,108 @@ mod tests {
         );
         assert!(tls_warning(&url("postgresql://localhost:5432/starfish")).is_none());
         assert!(tls_warning(&url("postgresql://127.0.0.1:5432/starfish")).is_none());
+    }
+
+    #[test]
+    fn tells_the_backends_apart() {
+        assert_eq!(
+            Backend::of(&url("postgresql://db/starfish")).unwrap(),
+            Backend::Postgres
+        );
+        assert_eq!(
+            Backend::of(&url("postgres://db/starfish")).unwrap(),
+            Backend::Postgres
+        );
+        assert_eq!(
+            Backend::of(&url("sqlite:///var/lib/starfish/starfish.db")).unwrap(),
+            Backend::Sqlite
+        );
+        assert!(Backend::of(&url("mysql://db/starfish")).is_err());
+    }
+
+    #[test]
+    fn reads_absolute_and_relative_sqlite_paths() {
+        assert_eq!(
+            sqlite_path(&url("sqlite:///var/lib/starfish/starfish.db")).unwrap(),
+            PathBuf::from("/var/lib/starfish/starfish.db")
+        );
+        assert_eq!(
+            sqlite_path(&url("sqlite:starfish.db")).unwrap(),
+            PathBuf::from("starfish.db")
+        );
+        assert_eq!(
+            sqlite_path(&url("sqlite:///tmp/with%20space.db")).unwrap(),
+            PathBuf::from("/tmp/with space.db")
+        );
+    }
+
+    #[test]
+    fn refuses_a_sqlite_url_with_a_host() {
+        let err = sqlite_path(&url("sqlite://starfish.db")).unwrap_err();
+
+        assert!(format!("{err:#}").contains("sqlite:///"), "{err:#}");
+    }
+
+    #[test]
+    fn refuses_an_in_memory_sqlite_database() {
+        assert!(sqlite_path(&url("sqlite::memory:")).is_err());
+    }
+
+    #[test]
+    fn says_nothing_about_tls_for_sqlite() {
+        assert!(tls_warning(&url("sqlite:///var/lib/starfish/starfish.db")).is_none());
+    }
+
+    #[test]
+    fn refuses_a_password_file_for_sqlite() {
+        let dir = tempdir();
+        let password = dir.join("password");
+
+        write_private(&password, "hunter2");
+
+        let db = url(&format!("sqlite://{}", dir.join("pw.db").display()));
+
+        assert!(connection_url(&db, Some(&password)).is_err());
+    }
+
+    #[test]
+    fn creates_a_missing_sqlite_database_privately() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir();
+        let path = dir.join("new.db");
+
+        let _ = std::fs::remove_file(&path);
+
+        connection_url(&url(&format!("sqlite://{}", path.display())), None).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn accepts_a_sqlite_database_shared_with_a_group() {
+        let dir = tempdir();
+        let path = dir.join("group.db");
+
+        write_private(&path, "");
+        set_mode(&path, 0o660);
+
+        assert!(connection_url(&url(&format!("sqlite://{}", path.display())), None).is_ok());
+    }
+
+    #[test]
+    fn refuses_a_sqlite_database_others_can_read() {
+        let dir = tempdir();
+        let path = dir.join("open.db");
+
+        write_private(&path, "");
+        set_mode(&path, 0o644);
+
+        let err = connection_url(&url(&format!("sqlite://{}", path.display())), None).unwrap_err();
+
+        assert!(format!("{err:#}").contains("chmod 660"), "{err:#}");
     }
 
     fn tempdir() -> std::path::PathBuf {

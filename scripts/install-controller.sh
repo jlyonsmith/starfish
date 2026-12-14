@@ -4,6 +4,10 @@
 # `starfish_owner`, and a `starfishd` role that can read everything and write
 # three heartbeat columns.
 #
+# With --sqlite it uses a SQLite file in /var/lib/starfish instead, shared
+# between the controller and the admin group through the file's group.  There
+# are no roles then, and nothing in PostgreSQL is touched.
+#
 # The binaries and the deployment files are expected beside this script, which
 # is how the release archive is laid out:
 #
@@ -30,7 +34,13 @@ DB_PW_FILE="$ETC_DIR/db.password"
 ETC_TLS_CERT="$ETC_DIR/server.crt"
 ETC_TLS_KEY="$ETC_DIR/server.key"
 ADMIN_SOCKET=/run/starfishd/starfishd.sock
+# Fixed, because the unit names it in ReadWritePaths=.
+SQLITE_DIR=/var/lib/starfish
+SQLITE_DB="$SQLITE_DIR/starfish.db"
 
+# postgresql or sqlite; decided by the flags, else the existing config, else
+# asked.
+DB_KIND=""
 SQL_HOST=""
 SQL_PORT=""
 SQL_DATABASE=""
@@ -48,6 +58,8 @@ usage() {
     cat <<'EOF'
 Usage: install-controller.sh [options]
 
+  --sqlite                 keep the database in a SQLite file,
+                           /var/lib/starfish/starfish.db, instead of PostgreSQL
   --sql-host HOST          PostgreSQL server address (default: localhost)
   --sql-port PORT          PostgreSQL port (default: 5432)
   --sql-database NAME      database to use or create (default: starfish)
@@ -62,7 +74,7 @@ Usage: install-controller.sh [options]
   --admin-socket-group G   group allowed to run `starfish-admin refresh`
                            (default: starfish-admins; "-" for none)
   --log-level LEVEL        error, warn, info, debug or trace (default: info)
-  --skip-database          do not touch PostgreSQL at all
+  --skip-database          do not touch PostgreSQL, or the SQLite file, at all
   --non-interactive        never prompt; use defaults and fail if one is missing
   -h, --help               this message
 
@@ -71,11 +83,20 @@ re-run with no arguments repairs an installation without changing it.
 EOF
 }
 
+want_kind() {
+    if [ -n "$DB_KIND" ] && [ "$DB_KIND" != "$1" ]; then
+        printf -- '--sqlite cannot be combined with the --sql-* options\n' >&2
+        exit 2
+    fi
+    DB_KIND=$1
+}
+
 while [ $# -gt 0 ]; do
     case $1 in
-        --sql-host)     SQL_HOST=$2; shift 2 ;;
-        --sql-port)     SQL_PORT=$2; shift 2 ;;
-        --sql-database) SQL_DATABASE=$2; shift 2 ;;
+        --sqlite)       want_kind sqlite; shift ;;
+        --sql-host)     want_kind postgresql; SQL_HOST=$2; shift 2 ;;
+        --sql-port)     want_kind postgresql; SQL_PORT=$2; shift 2 ;;
+        --sql-database) want_kind postgresql; SQL_DATABASE=$2; shift 2 ;;
         --superuser)    SUPERUSER=$2; shift 2 ;;
         --listen)       LISTEN=$2; shift 2 ;;
         --tls-cert)     TLS_CERT=$2; shift 2 ;;
@@ -193,19 +214,50 @@ if command -v file > /dev/null; then
     esac
 fi
 
-if [ "$SKIP_DATABASE" -eq 0 ]; then
-    command -v psql > /dev/null \
-        || fail "psql is not installed (apt install postgresql-client), or use --skip-database"
-    command -v openssl > /dev/null || fail "openssl is not installed"
-fi
-
 # --- settings ---------------------------------------------------------------
 
 info "Configuration"
 
 # Anything already configured is the default, so a re-run with no flags is a
-# no-op rather than a reset.
-EXISTING_URL=$(conf_value sql_server "$CONF")
+# no-op rather than a reset.  `sql_server` is the old name for `database_url`,
+# still read so an older installation is picked up; it is rewritten under the
+# new name.
+EXISTING_URL=$(conf_value database_url "$CONF")
+[ -n "$EXISTING_URL" ] || EXISTING_URL=$(conf_value sql_server "$CONF")
+
+case $EXISTING_URL in
+    sqlite:*)
+        if [ "$DB_KIND" = "postgresql" ]; then
+            note "switching from SQLite to PostgreSQL; nothing in $SQLITE_DB is copied over"
+        fi
+        [ -n "$DB_KIND" ] || DB_KIND=sqlite
+        EXISTING_URL=""
+        ;;
+    ?*)
+        if [ "$DB_KIND" = "sqlite" ]; then
+            note "switching from PostgreSQL to SQLite; nothing in the database is copied over"
+        fi
+        [ -n "$DB_KIND" ] || DB_KIND=postgresql
+        ;;
+esac
+
+if [ -z "$DB_KIND" ]; then
+    if [ "$INTERACTIVE" -eq 1 ]; then
+        printf '\n  PostgreSQL lets the controller run with read-only access to everything\n'
+        printf '  but three heartbeat columns.  SQLite needs no database server, but the\n'
+        printf '  controller can then write every table, and administrators must work on\n'
+        printf '  this machine.\n'
+        prompt DB_KIND "  Database (postgresql or sqlite)" postgresql
+    else
+        DB_KIND=postgresql
+    fi
+fi
+
+case $DB_KIND in
+    postgresql|sqlite) ;;
+    *) fail "the database must be postgresql or sqlite, not '$DB_KIND'" ;;
+esac
+
 if [ -n "$EXISTING_URL" ]; then
     rest=${EXISTING_URL#*://}
     rest=${rest#*@}
@@ -222,9 +274,11 @@ fi
 [ -n "$ADMIN_GROUP" ] || ADMIN_GROUP=$(conf_value admin_socket_group "$CONF")
 [ -n "$LOG_LEVEL" ] || LOG_LEVEL=$(conf_value log_level "$CONF")
 
-[ -n "$SQL_HOST" ] || prompt SQL_HOST "PostgreSQL server address" localhost
-[ -n "$SQL_PORT" ] || prompt SQL_PORT "PostgreSQL port" 5432
-[ -n "$SQL_DATABASE" ] || prompt SQL_DATABASE "Database name" starfish
+if [ "$DB_KIND" = "postgresql" ]; then
+    [ -n "$SQL_HOST" ] || prompt SQL_HOST "PostgreSQL server address" localhost
+    [ -n "$SQL_PORT" ] || prompt SQL_PORT "PostgreSQL port" 5432
+    [ -n "$SQL_DATABASE" ] || prompt SQL_DATABASE "Database name" starfish
+fi
 [ -n "$LISTEN" ] || prompt LISTEN "Address to serve agents on" 0.0.0.0:9600
 
 # Two security choices worth stopping for.  Both default to the safer answer.
@@ -244,6 +298,10 @@ if [ -z "$ADMIN_GROUP" ] && [ "$INTERACTIVE" -eq 1 ]; then
     printf '\n  The admin socket is mode 0600 unless it belongs to a group, so only\n'
     printf '  root could run `starfish-admin refresh`.  Naming a group lets\n'
     printf '  administrators with their own accounts do it.\n'
+    if [ "$DB_KIND" = "sqlite" ]; then
+        printf '  With SQLite the group also owns the database file, so its members\n'
+        printf '  can run every other `starfish-admin` command too.\n'
+    fi
     prompt ADMIN_GROUP "  Group for the admin socket (\"-\" for none)" starfish-admins
 fi
 
@@ -258,13 +316,30 @@ fi
 
 # `prefer` encrypts when the server offers it but never checks who answered, so
 # a remote database is asked for a verified connection instead.
-if is_local "$SQL_HOST"; then
+if [ "$DB_KIND" = "sqlite" ] || is_local "$SQL_HOST"; then
     SSL_MODE=""
 else
     SSL_MODE="?sslmode=verify-full&sslrootcert=system"
 fi
 
-printf '  database    postgresql://%s@%s:%s/%s\n' "$SERVICE_USER" "$SQL_HOST" "$SQL_PORT" "$SQL_DATABASE"
+if [ "$DB_KIND" = "sqlite" ]; then
+    DATABASE_URL="sqlite://$SQLITE_DB"
+else
+    DATABASE_URL="postgresql://$SERVICE_USER@$SQL_HOST:$SQL_PORT/$SQL_DATABASE$SSL_MODE"
+fi
+
+# The group the SQLite file and its directory belong to: the admin group when
+# there is one, so its members can write the database, else the controller's
+# own, which leaves only it and root.
+SQLITE_GROUP=${ADMIN_GROUP:-$SERVICE_USER}
+
+if [ "$SKIP_DATABASE" -eq 0 ] && [ "$DB_KIND" = "postgresql" ]; then
+    command -v psql > /dev/null \
+        || fail "psql is not installed (apt install postgresql-client), or use --skip-database"
+    command -v openssl > /dev/null || fail "openssl is not installed"
+fi
+
+printf '  database    %s\n' "$DATABASE_URL"
 printf '  listen      %s (%s)\n' "$LISTEN" "$([ -n "$TLS_CERT" ] && echo wss:// || echo ws://)"
 printf '  admin group %s\n' "${ADMIN_GROUP:-none, so the socket is 0600}"
 
@@ -310,7 +385,46 @@ install_file "$SCRIPT_DIR/starfish-admin" "$ADMIN_BIN" 0755 root root || true
 
 if [ "$SKIP_DATABASE" -eq 1 ]; then
     info "Database (skipped)"
-    note "--skip-database was given; nothing in PostgreSQL was touched"
+    note "--skip-database was given; nothing in the database was touched"
+elif [ "$DB_KIND" = "sqlite" ]; then
+    info "Database"
+
+    # Setgid, so a journal an administrator's `starfish-admin` creates beside
+    # the database lands in the same group as the database itself, and the
+    # controller can still open it.
+    if [ -d "$SQLITE_DIR" ] \
+        && [ "$(stat -c '%U:%G %a' "$SQLITE_DIR")" = "$SERVICE_USER:$SQLITE_GROUP 2770" ]; then
+        same "$SQLITE_DIR"
+    else
+        install -o "$SERVICE_USER" -g "$SQLITE_GROUP" -m 2770 -d "$SQLITE_DIR"
+        # `install -d` leaves an existing directory's mode alone.
+        chown "$SERVICE_USER:$SQLITE_GROUP" "$SQLITE_DIR"
+        chmod 2770 "$SQLITE_DIR"
+        changed "$SQLITE_DIR"
+    fi
+
+    # Made here, empty, with the right owner and mode, rather than left to the
+    # first process to open it: that would be root running init-db below, and
+    # the file would be root's.  Both tools refuse it if others can read it,
+    # because it holds every agent's key.
+    if [ -f "$SQLITE_DB" ] \
+        && [ "$(stat -c '%U:%G %a' "$SQLITE_DB")" = "$SERVICE_USER:$SQLITE_GROUP 660" ]; then
+        same "$SQLITE_DB"
+    else
+        [ -f "$SQLITE_DB" ] || install -o "$SERVICE_USER" -g "$SQLITE_GROUP" -m 0660 /dev/null "$SQLITE_DB"
+        chown "$SERVICE_USER:$SQLITE_GROUP" "$SQLITE_DB"
+        chmod 0660 "$SQLITE_DB"
+        changed "$SQLITE_DB"
+    fi
+
+    # The schema is created, not migrated, so this runs once.  A database
+    # SQLite has never written to is an empty file.
+    if [ -s "$SQLITE_DB" ]; then
+        same "schema in $SQLITE_DB"
+    else
+        "$ADMIN_BIN" --database "$DATABASE_URL" init-db > /dev/null
+        changed "schema in $SQLITE_DB"
+    fi
 else
     info "Database"
 
@@ -467,9 +581,9 @@ info "Controller configuration"
 
 conf_tmp=$(mktemp)
 {
-    printf 'sql_server = "postgresql://%s@%s:%s/%s%s"\n' \
-        "$SERVICE_USER" "$SQL_HOST" "$SQL_PORT" "$SQL_DATABASE" "$SSL_MODE"
-    [ "$SKIP_DATABASE" -eq 1 ] || printf 'password_file = "%s"\n' "$DB_PW_FILE"
+    printf 'database_url = "%s"\n' "$DATABASE_URL"
+    [ "$SKIP_DATABASE" -eq 1 ] || [ "$DB_KIND" = "sqlite" ] \
+        || printf 'password_file = "%s"\n' "$DB_PW_FILE"
     printf 'listen = "%s"\n' "$LISTEN"
     [ -z "$TLS_CERT" ] || printf 'tls_cert = "%s"\n' "$TLS_CERT"
     [ -z "$TLS_KEY" ] || printf 'tls_key = "%s"\n' "$TLS_KEY"
@@ -494,15 +608,21 @@ install_file "$SCRIPT_DIR/starfishd.service" "$UNIT" 0644 root root && unit_chan
 
 # Ordering after postgresql.service is in the unit already; wanting it only
 # makes sense when the database really is on this host.
-if is_local "$SQL_HOST"; then
+pg_dropin="$DROPIN_DIR/postgresql.conf"
+
+if [ "$DB_KIND" = "postgresql" ] && is_local "$SQL_HOST"; then
     if systemctl list-unit-files postgresql.service > /dev/null 2>&1 \
         && systemctl cat postgresql.service > /dev/null 2>&1; then
         dropin_tmp=$(mktemp)
         printf '[Unit]\nWants=postgresql.service\n' > "$dropin_tmp"
-        install_file "$dropin_tmp" "$DROPIN_DIR/postgresql.conf" 0644 root root \
+        install_file "$dropin_tmp" "$pg_dropin" 0644 root root \
             && unit_changed=1 || true
         rm -f "$dropin_tmp"
     fi
+elif [ -f "$pg_dropin" ]; then
+    rm -f "$pg_dropin"
+    unit_changed=1
+    changed "$pg_dropin removed"
 fi
 
 # The controller gives its own socket away to the admin group, and the kernel
@@ -554,7 +674,18 @@ else
     printf '\n\033[32mController installed.\033[0m %s change(s).\n' "$CHANGES"
 fi
 
-if [ -n "$ADMIN_GROUP" ]; then
+if [ "$DB_KIND" = "sqlite" ]; then
+    if [ -n "$ADMIN_GROUP" ]; then
+        printf 'Add administrators to the %s group.  With SQLite that is all they need, for\n' "$ADMIN_GROUP"
+        printf 'every `starfish-admin` command, and it is as much as giving them the database:\n'
+        printf '    usermod -aG %s <user>\n' "$ADMIN_GROUP"
+    else
+        printf 'With no admin group only root can run `starfish-admin`.\n'
+    fi
+    printf 'Point it at the database once rather than on every command:\n'
+    printf "    export STARFISH_DATABASE_URL='%s'\n" "$DATABASE_URL"
+    printf '    starfish-admin user list\n'
+elif [ -n "$ADMIN_GROUP" ]; then
     printf 'Add administrators to the %s group so they can run `starfish-admin refresh`:\n' "$ADMIN_GROUP"
     printf '    usermod -aG %s <user>\n' "$ADMIN_GROUP"
 fi
@@ -562,7 +693,7 @@ fi
 # That group covers `refresh` and nothing else, because `refresh` is the one
 # command that talks to the controller instead of the database.  Everything else
 # needs a database login, which is a separate thing entirely.
-if [ "$SKIP_DATABASE" -eq 0 ]; then
+if [ "$SKIP_DATABASE" -eq 0 ] && [ "$DB_KIND" = "postgresql" ]; then
     printf '\nEvery other `starfish-admin` command needs a database login of its own, in the\n'
     printf 'starfish_admins role, which holds the write grants on %s.  Give each\n' "$SQL_DATABASE"
     printf 'administrator their own; a shared login makes any audit trail worthless:\n'

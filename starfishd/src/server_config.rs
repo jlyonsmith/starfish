@@ -12,12 +12,22 @@ const DEFAULT_ADMIN_SOCKET: &str = "/run/starfishd.sock";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerConfig {
-    /// The PostgreSQL database holding the configuration. Required: there is no
-    /// database a controller could sensibly guess at.
-    pub sql_server: Url,
+    /// The database holding the configuration: `postgresql://host/db` or
+    /// `sqlite:///path/to/starfish.db`. Required: there is no database a
+    /// controller could sensibly guess at.
+    #[serde(default)]
+    pub database_url: Option<Url>,
+
+    /// The old name for `database_url`, still read so an existing config file
+    /// keeps working. A separate field rather than a serde alias, because a
+    /// file using one name and a command line using the other would otherwise
+    /// be a duplicate field rather than the command line winning.
+    #[serde(default, skip_serializing)]
+    pub sql_server: Option<Url>,
 
     /// File holding the database password, so it never appears in `ps` output
-    /// or shell history. Takes precedence over a password in `sql_server`.
+    /// or shell history. Takes precedence over a password in `database_url`.
+    /// PostgreSQL only; refused for SQLite, which has no password.
     #[serde(default)]
     pub password_file: Option<PathBuf>,
 
@@ -50,8 +60,16 @@ pub struct ServerConfig {
 impl ServerConfig {
     /// The URL to connect to the database with, and a warning to log if the
     /// connection will not be verified.
-    pub fn database_url(&self) -> anyhow::Result<(url::Url, Option<String>)> {
-        let url = starfish_db::connection_url(&self.sql_server, self.password_file.as_deref())?;
+    pub fn connection(&self) -> anyhow::Result<(url::Url, Option<String>)> {
+        let configured = self
+            .database_url
+            .as_ref()
+            .or(self.sql_server.as_ref())
+            .ok_or_else(|| {
+                anyhow::anyhow!("No database is configured; set database_url or pass --database")
+            })?;
+
+        let url = starfish_db::connection_url(configured, self.password_file.as_deref())?;
         let warning = starfish_db::tls_warning(&url);
 
         Ok((url, warning))
@@ -82,4 +100,72 @@ fn default_admin_socket() -> PathBuf {
 
 fn default_log_level() -> LevelFilter {
     LevelFilter::Info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server_args::ServerArgs;
+    use clap::Parser;
+    use figment::{
+        Figment,
+        providers::{Format, Serialized, Toml},
+    };
+
+    /// Merges the way `main` does, file first and command line on top.
+    fn config(file: &str, args: &[&str]) -> ServerConfig {
+        let args =
+            ServerArgs::try_parse_from(std::iter::once("starfishd").chain(args.iter().copied()))
+                .unwrap();
+
+        Figment::new()
+            .merge(Toml::string(file))
+            .merge(Serialized::defaults(&args))
+            .extract()
+            .unwrap()
+    }
+
+    fn url_of(config: &ServerConfig) -> String {
+        config.connection().unwrap().0.to_string()
+    }
+
+    #[test]
+    fn still_reads_the_old_sql_server_key() {
+        let config = config(r#"sql_server = "postgresql://localhost/old""#, &[]);
+
+        assert_eq!(url_of(&config), "postgresql://localhost/old");
+    }
+
+    #[test]
+    fn the_command_line_beats_the_old_key_in_the_file() {
+        let config = config(
+            r#"sql_server = "postgresql://localhost/old""#,
+            &["--database", "postgresql://localhost/new"],
+        );
+
+        assert_eq!(url_of(&config), "postgresql://localhost/new");
+    }
+
+    #[test]
+    fn the_old_flag_still_works() {
+        let config = config("", &["--sql-server", "postgresql://localhost/flag"]);
+
+        assert_eq!(url_of(&config), "postgresql://localhost/flag");
+    }
+
+    #[test]
+    fn the_new_key_beats_the_old_one_in_the_same_file() {
+        let config = config(
+            "sql_server = \"postgresql://localhost/old\"\n\
+             database_url = \"postgresql://localhost/new\"",
+            &[],
+        );
+
+        assert_eq!(url_of(&config), "postgresql://localhost/new");
+    }
+
+    #[test]
+    fn insists_on_a_database() {
+        assert!(config("", &[]).connection().is_err());
+    }
 }

@@ -7,19 +7,21 @@ const GLOBAL_OPTIONS: &str = "Global Options";
 #[derive(Parser)]
 #[command(version, about = "Starfish administration tool")]
 pub struct AdminArgs {
-    /// URL of the PostgreSQL server
+    /// Database URL: postgresql://host/db or sqlite:///path/to/starfish.db
+    /// [default: postgresql://localhost:5432/starfish]
     ///
+    /// STARFISH_SQL_SERVER is still read when STARFISH_DATABASE_URL is unset.
     #[arg(
-        long,
+        long = "database",
         short = 'p',
+        visible_alias = "postgres-server",
         global = true,
         help_heading = GLOBAL_OPTIONS,
-        env = "STARFISH_SQL_SERVER",
-        default_value = "postgresql://localhost:5432/starfish",
+        env = "STARFISH_DATABASE_URL",
         verbatim_doc_comment
     )]
-    pub postgres_server: Url,
-    /// File holding the database password
+    pub database_url: Option<Url>,
+    /// File holding the PostgreSQL password
     #[arg(
         long,
         global = true,

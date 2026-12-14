@@ -2,7 +2,7 @@
 
 mod connect;
 
-pub use connect::{connection_url, redact, tls_warning};
+pub use connect::{Backend, connection_url, redact, sqlite_path, tls_warning};
 
 // User
 #[derive(Debug, toasty::Model)]
