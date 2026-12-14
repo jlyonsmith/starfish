@@ -11,7 +11,11 @@ use url::Url;
 #[clap(version, about, long_about = None)]
 pub struct ServerArgs {
     /// Config file path
-    #[arg(long = "config", short = 'c', default_value = "/etc/starfishd.conf")]
+    #[arg(
+        long = "config",
+        short = 'c',
+        default_value = "/etc/starfish/starfishd.conf"
+    )]
     #[serde(skip)]
     pub config_path: PathBuf,
 
