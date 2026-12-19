@@ -1,9 +1,9 @@
 {
   vars: {
     major: 0,
-    minor: 6,
+    minor: 7,
     patch: 0,
-    build: 10,
+    build: 11,
     tz: "America/Los_Angeles",
   },
   calcVars: {
