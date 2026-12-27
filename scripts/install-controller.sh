@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Installs the Starfish controller, as the Database access section of the
-# README describes: an unprivileged service account, a database owned by
-# `starfish_owner`, and a `starfishd` role that can read everything and write
-# three heartbeat columns.
+# Installs the Starfish controller: an unprivileged service account, a database
+# owned by `starfish_owner`, and a `starfishd` role that can read everything and
+# write three heartbeat columns, as "Database access" in DEVELOPER.md describes.
 #
 # With --sqlite it uses a SQLite file in /var/lib/starfish instead, shared
 # between the controller and the admin group through the file's group.  There

@@ -1,381 +1,413 @@
 # Starfish
 
-Starfish is a system that allows you to easily synchronize users, SSH keys, security groups, and sudo privileges across Linux systems.
+Starfish manages user accounts on a fleet of Ubuntu or Debian hosts from one database. For each host it maintains:
 
-## How It Works
+- **Accounts.** It creates, renames and deletes them. Each account has a home directory, `/bin/bash` and no password.
+- **SSH keys.** Each user's `~/.ssh/authorized_keys` holds exactly the keys in the database.
+- **Sudo.** Users granted sudo get password-less `sudo` through the `starfish-sudo` group.
+- **Group membership.** Users are added to and removed from existing Linux groups.
 
-```mermaid
-flowchart LR
-    admin["starfish_admin<br/>(CLI)"]
-    db[("PostgreSQL<br/>or SQLite")]
-    ctl["starfishd<br/>(controller)"]
-    a1["starfish_agent<br/>(host)"]
-    a2["starfish_agent<br/>(host)"]
+You record people, keys and access in the database with `starfish-admin`. A controller, `starfishd`, sends each host its configuration over a WebSocket. An agent on each host, `starfish-agent`, applies it.
 
-    admin -- "reads and writes" --> db
-    admin -- "refresh, over a<br/>Unix socket" --> ctl
-    ctl -- "reads" --> db
-    ctl <-- "ws/wss, MessagePack" --> a1
-    ctl <-- "ws/wss, MessagePack" --> a2
-    a1 -- "sudo, on a pipe" --> h1["starfish-sync<br/>(root)"]
-    a2 -- "sudo, on a pipe" --> h2["starfish-sync<br/>(root)"]
+Starfish does not set passwords, and it does not create or delete Linux groups.
+
+- [Concepts](#concepts)
+- [Install the controller](#install-the-controller)
+- [Add hosts](#add-hosts)
+- [Reference](#reference)
+
+Building and testing Starfish yourself is covered in [DEVELOPER.md](DEVELOPER.md).
+
+## Concepts
+
+| Term | Meaning |
+| --- | --- |
+| **User** | A person. Their alias is their login name on every host. They have any number of SSH keys. |
+| **Host group** | A set of hosts, and the users who get accounts on all of them. |
+| **Membership** | A user in a host group, with sudo or not, and a list of Linux groups to join on its hosts. |
+| **Host** | A machine running the agent. It belongs to one host group, and authenticates with a 16-character agent key. |
+
+## Install the controller
+
+The controller runs on one Ubuntu or Debian machine with systemd, on `aarch64` or `x86_64`. Agents connect to it on port 9600, so open that port to your hosts.
+
+### 1. Choose a database
+
+| | PostgreSQL | SQLite |
+| --- | --- | --- |
+| Server needed | Yes, local or remote | No |
+| Controller's access | Read everything, write only heartbeat times | Read and write everything |
+| Who can administer | Anyone with a database login in `starfish_admins`, from any machine | Members of the admin group, on the controller's machine |
+
+Anyone who can write to the database can give themselves sudo on every host. With PostgreSQL, a compromised controller cannot do that. With SQLite, it can. Use PostgreSQL unless a single machine with a few trusted administrators is all you need. There is no tool to move data between the two.
+
+For a local PostgreSQL, install it first:
+
+```sh
+sudo apt install postgresql
 ```
 
-- **`starfish_db`** holds the [Toasty](https://docs.rs/toasty) models that define
-  the schema.
-- **`starfish_msg`** holds the wire protocol shared by everything else: the controller/agent messages, the admin socket messages, and the `AgentKey` type. Messages are MessagePack, encoded by field name so adding a field does not break a peer built against an older version.
-- **`starfishd`** is the controller. It connects to the database (PostgreSQL or SQLite), serves agents over a WebSocket, and listens on a Unix domain socket for administrative nudges. When an agent connects it is sent the configuration for its host.
-- **`starfish_agent`** runs on each Ubuntu host as an unprivileged service account. It connects to the controller, sends a heartbeat on a timer, and hands each configuration to the helper below. It never talks to the database and never changes the host itself.
-- **`starfish_sync`** is the small privileged helper the agent invokes through `sudo`. It is the only part that runs as root
-- **`starfish_admin`** is the CLI. It reads and writes the database directly and contacts the controller only to trigger a refresh.
+### 2. Choose `ws://` or `wss://`
 
-## Installing
+Agents connect over a WebSocket. Without TLS (`ws://`), agent keys and each host's configuration cross the network unencrypted, and an attacker on the network can impersonate the controller and give themselves accounts. Use `wss://` unless every host is on a network you trust.
 
-Each release publishes a `.deb` package for the agent and one for the controller, for Ubuntu and Debian on `aarch64` and `x86_64`, named `starfish-<agent|controller>-<version>-<arch>.deb`. `uname -m` prints the architecture in the form the names use.
+For `wss://` the controller needs a certificate and its private key, as local PEM files. Get them in one of these two ways.
 
-Install the controller first:
+#### Certbot
 
-```bash
-VERSION=v1.0.0
+Use this when the controller has a public DNS name. Agents trust the certificate without any setup.
+
+1. Get the certificate. `--standalone` needs port 80 reachable from the internet. Use a DNS plugin otherwise.
+
+   ```sh
+   sudo apt install certbot
+   sudo certbot certonly --standalone -d starfish.example.com
+   ```
+
+2. The controller runs as the `starfishd` account, which cannot read `/etc/letsencrypt`. Create the account now, as the installer would, and a deploy hook that opens the certificate to it after every renewal:
+
+   ```sh
+   sudo adduser --system --group --no-create-home --shell /usr/sbin/nologin starfishd
+   sudo tee /etc/letsencrypt/renewal-hooks/deploy/starfishd.sh > /dev/null <<'EOF'
+   #!/bin/sh
+   chgrp starfishd /etc/letsencrypt/live /etc/letsencrypt/archive
+   chmod 0750 /etc/letsencrypt/live /etc/letsencrypt/archive
+   chgrp starfishd /etc/letsencrypt/archive/*/privkey*.pem
+   chmod 0640 /etc/letsencrypt/archive/*/privkey*.pem
+   # Restarts the controller only if it is running; it is not yet on first use.
+   systemctl try-reload-or-restart starfishd 2> /dev/null || true
+   EOF
+   sudo chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/starfishd.sh
+   sudo /etc/letsencrypt/renewal-hooks/deploy/starfishd.sh
+   ```
+
+3. When installing, give these paths:
+
+   ```text
+   /etc/letsencrypt/live/starfish.example.com/fullchain.pem
+   /etc/letsencrypt/live/starfish.example.com/privkey.pem
+   ```
+
+   The controller then reads them where they are, and renewals need no further steps.
+
+#### Private CA
+
+Use this for an internal name, or when you don't want a public certificate. Every agent must be given the CA's certificate when it is installed.
+
+1. Create the CA once, on a machine you trust. Keep `ca.key` secret. Anyone holding it can impersonate the controller.
+
+   ```sh
+   openssl req -x509 -new -noenc -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+       -keyout ca.key -out ca.crt -days 3650 -subj "/CN=Starfish CA" \
+       -addext "basicConstraints=critical,CA:TRUE" \
+       -addext "keyUsage=critical,keyCertSign,cRLSign"
+   ```
+
+2. Issue the controller's certificate. The DNS name must be the one agents will use in the controller URL.
+
+   ```sh
+   openssl req -new -noenc -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+       -keyout server.key -out server.csr -subj "/CN=starfish.example.com"
+   printf 'subjectAltName=DNS:starfish.example.com\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n' \
+       > server.ext
+   openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+       -out server.crt -days 825 -extfile server.ext
+   ```
+
+3. Copy `server.crt` and `server.key` to the controller and give their paths when installing. The installer copies them into `/etc/starfish`, because the controller cannot read files under `/home`. To replace them later, run the installer again with `--tls-cert` and `--tls-key`.
+
+4. Make `ca.crt` available to the agents. Either copy it to each host, or publish it at an `https://` URL, for example behind Cloudflare. It is a public certificate, not a secret. Note its fingerprint, which the agent installer prints for you to compare:
+
+   ```sh
+   openssl x509 -noout -fingerprint -sha256 -in ca.crt
+   ```
+
+### 3. Install
+
+Releases are on [GitHub](https://github.com/jlyonsmith/starfish/releases), as `starfish-controller-<version>-<arch>.deb` and `starfish-agent-<version>-<arch>.deb`. `<arch>` is what `uname -m` prints.
+
+The commands below install the latest release. To install a specific one, set `VERSION` to its tag from the releases page, such as `v0.7.0`, instead of looking it up.
+
+```sh
+# Latest release.  For a specific one, set it instead: VERSION=v0.7.0
+VERSION=$(basename "$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/jlyonsmith/starfish/releases/latest)")
 curl -fsSLO "https://github.com/jlyonsmith/starfish/releases/download/$VERSION/starfish-controller-$VERSION-$(uname -m).deb"
 sudo apt install "./starfish-controller-$VERSION-$(uname -m).deb"
 ```
 
-The package unpacks the binaries, the deployment files and `install-controller.sh` into `/usr/lib/starfish-controller`, and its post-install step runs that script. The script will ask whether to use PostgreSQL or SQLite (`--sqlite` chooses SQLite without asking; see [Using SQLite](#using-sqlite) for what that gives up). For PostgreSQL it will ask for the server details, TLS certificate and key, create a database if it is missing, apply the database schema, apply the necessary database roles, create a service account `starfishd`, and start the controller under `systemd`.
+The package runs `/usr/lib/starfish-controller/install-controller.sh`. It asks for:
 
-Passwords for the `starfish_owner` and `starfishd` roles will be automatically generated, and written to `/etc/starfish/owner.password` and `/etc/starfish/db.password` at mode `0600`. The script also asks about a TLS certificate to enable secure WebSockets, and the access group for the admin socket (which is optional). The certificate and key must be local files.
+- the database: `postgresql` or `sqlite`, and for PostgreSQL its host, port and database name,
+- the address to listen on (default `0.0.0.0:9600`),
+- the TLS certificate and key (leave blank for `ws://`),
+- the admin group (default `starfish-admins`), whose members can run `starfish-admin refresh`. With SQLite they can also run every other `starfish-admin` command.
 
-Run `starfish-admin host add` to add a host.  Then install the agent on the host (you'll need the key the `add` operation printed), using the same `VERSION`:
+Then it creates the `starfishd` account, the database and schema, the database roles and their passwords, the configuration in `/etc/starfishd.conf`, and starts the `starfishd` service.
+
+For an unattended install, pass the options in `STARFISH_INSTALL_ARGS`, with absolute paths:
 
 ```sh
+sudo STARFISH_INSTALL_ARGS="--sqlite --tls-cert /etc/letsencrypt/live/starfish.example.com/fullchain.pem --tls-key /etc/letsencrypt/live/starfish.example.com/privkey.pem" \
+    apt install "./starfish-controller-$VERSION-$(uname -m).deb"
+```
+
+Check that it is running:
+
+```sh
+journalctl -u starfishd -f
+```
+
+### 4. Set up administrators
+
+Add each administrator to the admin group. They must log in again to pick up the group.
+
+```sh
+sudo usermod -aG starfish-admins <user>
+```
+
+**SQLite.** Group membership is all they need. Run `starfish-admin` on the controller's machine:
+
+```sh
+export STARFISH_DATABASE_URL=sqlite:///var/lib/starfish/starfish.db
+```
+
+**PostgreSQL.** Each administrator also needs their own database login in the `starfish_admins` role. On the controller's machine, with a local PostgreSQL, name it after their Linux account so it needs no password:
+
+```sh
+sudo -u postgres psql -d starfish -c 'CREATE ROLE <user> LOGIN IN ROLE starfish_admins'
+export STARFISH_DATABASE_URL='postgresql:///starfish?host=/var/run/postgresql'
+```
+
+For a remote PostgreSQL, give the role a password instead. Each administrator keeps it in a file only they can read (mode `0600`):
+
+```sh
+export STARFISH_DATABASE_URL='postgresql://<user>@db.example.com:5432/starfish?sslmode=verify-full&sslrootcert=system'
+export STARFISH_PASSWORD_FILE=~/.starfish.password
+```
+
+Check access with:
+
+```sh
+starfish-admin user list
+```
+
+## Add hosts
+
+Every step except installing the agent runs on the controller's machine, as an administrator.
+
+### 1. Create a host group
+
+```sh
+starfish-admin host-group add web
+```
+
+### 2. Add users
+
+The alias becomes the login name on every host.
+
+```sh
+starfish-admin user add ada --first-name Ada --last-name Lovelace \
+    --email ada@example.com --ssh-key "laptop:ssh-ed25519 AAAAC3Nz... ada@laptop"
+starfish-admin user add-key ada --name desktop --key "ssh-ed25519 AAAAC3Nz... ada@desktop"
+```
+
+A user with no keys gets an account they cannot log in to.
+
+### 3. Give users access to the host group
+
+```sh
+starfish-admin host-group add-user web --alias ada --sudoer --security-group developers,docker
+```
+
+`--sudoer` grants password-less sudo. `--security-group` names Linux groups to put the user in. Those groups must already exist on the hosts. Starfish does not create them, and reports a missing one as a warning.
+
+### 4. Add a host
+
+```sh
+starfish-admin host add web-1 --host-group web
+```
+
+This prints the host's agent key. The name is a label. The key is what identifies the host. Show the key again with `starfish-admin host show web-1`.
+
+### 5. Install the agent
+
+On the host:
+
+```sh
+# Latest release.  For a specific one, set it instead: VERSION=v0.7.0
+VERSION=$(basename "$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/jlyonsmith/starfish/releases/latest)")
 curl -fsSLO "https://github.com/jlyonsmith/starfish/releases/download/$VERSION/starfish-agent-$VERSION-$(uname -m).deb"
 sudo apt install "./starfish-agent-$VERSION-$(uname -m).deb"
 ```
 
-This runs `/usr/lib/starfish-agent/install-agent.sh`, which will ask for the controller URL and the agent key, and install the service account, the privileged helper, the sudo rule and the unit. For a `wss://` controller using an internal CA, you'll be asked for the CA's root certificate, as a local file or an `https://` URL; see [TLS on the Agent](#tls-on-the-agent). Without it the agent cannot connect to the controller.  Certbot installations don't need to do this.
+The agent and controller must be the same version. If the controller is not on the latest release, set `VERSION` to its version, which `starfishd --version` prints on the controller's machine. The package runs `/usr/lib/starfish-agent/install-agent.sh`, which asks for:
 
-Both install scripts are safe to run again. Everything is compared before it is written, so a second run on a correctly configured host reports that nothing changed and does not restart the service. A new binary does restart it, which is how an upgrade takes effect.
+- the controller URL, e.g. `wss://starfish.example.com:9600`,
+- the agent key from `host add`,
+- for `wss://`, the CA certificate to trust. Leave it blank for a Certbot certificate. For a private CA, give a file on the host or an `https://` URL. The installer prints the certificate's subject and SHA-256 fingerprint. Check them against your CA.
 
-The post-install step decides how to run the script:
-
-- **Upgrading**, or reinstalling over an existing configuration, runs it with `--non-interactive`, so the existing settings are kept and nothing is asked.
-- **A first install from a terminal** runs it interactively.
-- **A first install with no terminal**, such as under `DEBIAN_FRONTEND=noninteractive`, cannot ask anything, so it only unpacks and tells you to run the script yourself.
-
-For an unattended first install, pass the script's options in `STARFISH_INSTALL_ARGS`. They are split on whitespace, and `dpkg` runs the script from `/`, so give any file in them as an absolute path:
+For an unattended install:
 
 ```sh
-sudo STARFISH_INSTALL_ARGS="--controller-url wss://starfish.example.com:9600 --agent-key <key> --ca-cert https://pki.example.com/root.pem" \
+sudo STARFISH_INSTALL_ARGS="--controller-url wss://starfish.example.com:9600 --agent-key <key> --ca-cert https://pki.example.com/ca.crt" \
     apt install "./starfish-agent-$VERSION-$(uname -m).deb"
 ```
 
-You can also run either script directly at any time, from any directory, e.g. `sudo /usr/lib/starfish-agent/install-agent.sh --ca-cert ./root.pem`. `--help` lists the flags, and `--non-interactive` never prompts. Values already in the configuration file are used as defaults, so a re-run with no arguments repairs an installation without changing it.
-
-A failed installer does not fail the package, because `dpkg` would then leave it half configured; fix what it reports and run the script again.
-
-Removing a package stops and disables its service and deletes everything the script copied out of `/usr/lib`: the binaries, the unit, and for the agent the sudo rules, so managed users lose `sudo` too. Purging also deletes the configuration, and for the controller `/etc/starfish`. Service accounts, groups, installed CA certificates, managed user accounts and the database itself are always left alone.
-
-## Administration
-
-### TLS on the Controller
-
-If you supply a PEM certificate chain and its private key the controller will serve `wss://` instead of `ws://`.  You have to supply both a key and a certificate chain. PKCS#8, PKCS#1 and SEC1 keys all work. You can use a privately generated certificate, or use something like [Certbot](https://certbot.eff.org/).
-
-Keys may not live under `/home` because `starfishd.service` sets `ProtectHome=yes`. So, to install a self generated certificate and key, copy them somewhere in your `HOME` directory before running the installer and supply them to the script on the command line or interactively. The `install-controller.sh` script will copy the certificate to `/etc/starfish/server.crt` and the key to `/etc/starfish/server.key`.
-
-Otherwise, the script leaves the keys where they are so a renewal does not require re-running `install-controller.sh`. With certbot that means pointing the `tls_cert` and `tls_key` config settings at `/etc/letsencrypt/live/<name>/fullchain.pem` and `privkey.pem` directly. The `live` and `archive` directories are `0700 root:root`, so the controller cannot read through them until a deploy hook opens the path and restarts it. Here's an example hook file:
+The agent connects, receives its configuration and creates the accounts. Check with:
 
 ```sh
-# /etc/letsencrypt/renewal-hooks/deploy/starfishd.sh
-chgrp starfishd /etc/letsencrypt/live /etc/letsencrypt/archive
-chmod 0750 /etc/letsencrypt/live /etc/letsencrypt/archive
-chgrp starfishd /etc/letsencrypt/archive/<name>/privkey*.pem
-chmod 0640 /etc/letsencrypt/archive/<name>/privkey*.pem
-systemctl reload-or-restart starfishd
+journalctl -u starfish-agent -f        # on the host
+starfish-admin host list               # on the controller: Health is OK
 ```
 
-### TLS on the Agent
+### 6. Push changes
 
-Agents verify the controller against the **system trust store**. For a certificate signed by an internal CA, give `install-agent.sh` the CA's root certificate with `--ca-cert`, or when prompted, and the script will install it into `/usr/local/share/ca-certificates`. It can be a PEM file on the host, or an `https://` URL to download it from. Redirects are followed, as a CDN such as Cloudflare may use, but only to other `https://` addresses. A download that is not a PEM certificate, such as a challenge page served in its place, is refused. The script prints the certificate's subject and SHA-256 fingerprint before trusting it, so you can check them against the CA. You can ignore this for public certificates or if you already have the certificate installed.  `SSL_CERT_FILE`, but this is mostly just useful for testing.
-
-### Configuration
-
-A **host group** ties people to machines. Every **host** belongs to one host group, and every **user** in that host group gets an account on every host in it. Adding a user to a host group also names the **security groups** they belong to on its hosts — ordinary Linux groups, given with `--security-group` and stored on the membership itself. Users add any number of **SSH keys** and the agent installs them on the hosts in the `$HOME/.ssh` directory. Users are also made sudoers on the system by adding them to a special `starfish_sudo` group to allow the password-less sudo.  
-
-> There is not mechanism to set a users password current in Starfish.
-
-`starfishd` reads a TOML file in `/etc/starfishd.conf`, then environment variables (if applicable) then the command line.
-
-The format of the config file is:
-
-```toml
-database_url = "postgresql://starfish@db.example.com:5432/starfish"
-listen = "0.0.0.0:9600"
-tls_cert = "/etc/starfish/server.crt"
-tls_key = "/etc/starfish/server.key"
-```
-
-`database_url` is `postgresql://…` or `sqlite:///path/to/starfish.db`, and `--database` on the command line. It used to be `sql_server` and `--sql-server`, and both are still read; when both names are present, `database_url` wins.
-
-`starfishd` also uses a Unix socket to enable the `refresh` command to prompt connected agents to pick-up new configuration.  The socket is created mode `0600` for the owner and `0660` for `admin_socket_group` so administrators with their own accounts run `starfish-admin refresh` without having to `sudo`.
-
-> `/run` is writable only by root, and the controller deliberately is not root, so its socket lives in a systemd `RuntimeDirectory` at `/run/starfishd/starfishd.sock`. `/etc/tmpfiles.d/starfishd.conf` points `/run/starfishd.sock` at it, recreated on each boot because `/run` is emptied, so `starfish-admin` still finds the socket at its default path.
-
-`starfish_agent` reads a TOML file at `/etc/starfish_agent.conf`, then environment (if applicable) then the command line.
-
-The format of the config file is:
-
-```toml
-controller_url = "wss://starfish.example.com:9600"
-agent_key = "r7FevxIWzpBxVHRd"
-```
-
-The agent does not need root.  It runs in an unprivileged `starfish` account. It uses a helper running as `root` that takes no command line arguments, and is fed data via stdin to actually make changes. A lot of configuration work is done by the install script to sandbox the both the agent and its helper.
-
-Note, anyone who can write to the database can add a sudo user to any host with an agent. The install script locks down the database using several roles. You can add controller users to the `starfish_admins` group role. Give each administrator their own login that matches their controller login, which gives them Unix socket peer access to the database:
+Hosts receive their configuration when their agent connects, and when you refresh them. After changing anything, run:
 
 ```sh
-sudo -u postgres psql -d starfish \
-    -c 'CREATE ROLE <user-name> LOGIN IN ROLE starfish_admins'
+starfish-admin refresh          # every host
+starfish-admin refresh web-1    # one host
 ```
 
-Then they can do operations using this URL:
+## Reference
+
+### Commands
+
+All commands take `--help`.
+
+| Task | Command |
+| --- | --- |
+| List users, host groups, hosts | `user list`, `host-group list`, `host list` |
+| Show one in detail | `user show <alias>`, `host-group show <name>`, `host show <hostname>` |
+| Change a user's alias, name or email | `user update <alias> [--new-alias ...] [--first-name ...] [--last-name ...] [--email ...]` |
+| Add or remove a key | `user add-key <alias> --name <label> --key <key>`, `user remove-key <alias> --name <label>` |
+| Change sudo or groups | `host-group update-user <group> --alias <alias> [--sudoer] [--security-group ...]` |
+| Take a user off a host group's hosts | `host-group remove-user <group> --alias <alias>` |
+| Remove a user everywhere | `user remove <alias>` |
+| Move or rename a host | `host update <hostname> [--host-group <group>] [--new-hostname <name>]` |
+| Replace an agent key | `host rekey <hostname>`, then re-run the agent installer with `--agent-key` |
+| Remove a host or an empty host group | `host remove <hostname>`, `host-group remove <name>` |
+| Push changes now | `refresh [hostname]` |
+
+`update-user` replaces the membership's settings. Leaving out `--sudoer` revokes sudo, and the groups given replace the previous list.
+
+### What a sync does to a host
+
+Starfish marks every account it manages with `STARFISH-<id>` in the last field of its `GECOS`. It never touches an account without that mark, unless the configuration names it.
+
+- **Users no longer in the configuration are deleted, with their home directories.** That happens when a user is removed from the host group or the database, and to the old group's users when a host moves to another host group. The controller logs each deletion as a warning.
+- **A changed alias renames the account.** The uid and home directory are kept.
+- **An existing, unmarked account with a configured alias is taken over** and marked. The agent logs a warning naming it.
+- **`authorized_keys` is overwritten** with exactly the keys in the database. Local edits are lost.
+- **Group membership is added and removed** only for groups named in the host group's configuration, plus `starfish-sudo`. Membership of any other group is left alone.
+- **Sudo** is membership of `starfish-sudo`, which `/etc/sudoers.d/starfish-sudo` grants `NOPASSWD: ALL`. Ubuntu's own `sudo` group is not used, because managed accounts have no password.
+- **A configured group that a host lacks** is reported as missing. The rest of the configuration is still applied.
+- **A group is managed only while some member of the host group lists it.** When the last user with a group loses it, the group is no longer sent, so that user stays in it on the hosts. Remove them by hand with `sudo gpasswd -d <user> <group>`.
+
+Each user and group succeeds or fails on its own, and the controller logs the results.
+
+### Controller configuration: `/etc/starfishd.conf`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `database_url` | none | `postgresql://user@host:port/db` or `sqlite:///absolute/path.db` |
+| `password_file` | none | File holding the PostgreSQL password, mode `0600` |
+| `listen` | `0.0.0.0:9600` | Address agents connect to |
+| `tls_cert`, `tls_key` | none | PEM certificate chain and key. Both, or neither for `ws://` |
+| `admin_socket` | `/run/starfishd.sock` | The installer sets `/run/starfishd/starfishd.sock`. A link at the default path points to it. |
+| `admin_socket_group` | none | Group allowed to use the socket. Without one, only `starfishd` can. |
+| `log_level` | `info` | `error`, `warn`, `info`, `debug` or `trace` |
+
+Command line options override the file. After editing it, run `sudo systemctl restart starfishd`, or re-run the installer with new options.
+
+For a remote PostgreSQL the installer adds `?sslmode=verify-full&sslrootcert=system`, so the connection is encrypted and the server's certificate is checked. The driver's default, `prefer`, does neither reliably.
+
+### Agent configuration: `/etc/starfish_agent.conf`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `controller_url` | none | `ws://` or `wss://` address of the controller |
+| `agent_key` | none | The key from `host add` |
+| `heartbeat_secs` | `300` | Seconds between heartbeats. The controller caps it at an hour. |
+| `log_level` | `info` | `error`, `warn`, `info`, `debug` or `trace` |
+
+The file is readable only by root and the `starfish` account, because it holds the agent key.
+
+### Installer options
+
+Both installers are in `/usr/lib/starfish-controller` and `/usr/lib/starfish-agent`, and can be run again at any time from any directory. They change only what differs, and restart the service only when something it uses changed. With no options, they reuse the existing configuration.
+
+`install-controller.sh`:
+
+| Option | Meaning |
+| --- | --- |
+| `--sqlite` | Use `/var/lib/starfish/starfish.db` instead of PostgreSQL |
+| `--sql-host`, `--sql-port`, `--sql-database` | PostgreSQL server and database (defaults: `localhost`, `5432`, `starfish`) |
+| `--superuser NAME` | PostgreSQL superuser to create the database with (default `postgres`). A remote one is asked for its password, or reads `PGPASSWORD`. |
+| `--listen ADDR:PORT` | Address to serve agents on |
+| `--tls-cert PATH`, `--tls-key PATH` | Certificate chain and key for `wss://` |
+| `--admin-socket-group G` | Admin group, or `-` for none |
+| `--log-level LEVEL` | Controller log level |
+| `--skip-database` | Leave the database alone |
+| `--non-interactive` | Never prompt |
+
+`install-agent.sh`:
+
+| Option | Meaning |
+| --- | --- |
+| `--controller-url URL` | `ws://` or `wss://` address of the controller |
+| `--agent-key KEY` | The key from `host add` |
+| `--ca-cert PATH\|URL` | CA certificate to add to the system trust store. Redirects are followed to `https://` addresses only. |
+| `--heartbeat-secs N` | Seconds between heartbeats |
+| `--log-level LEVEL` | Agent log level |
+| `--non-interactive` | Never prompt |
+
+### Packages
+
+| Situation | What the package does |
+| --- | --- |
+| First install, from a terminal | Runs the installer interactively |
+| First install with `STARFISH_INSTALL_ARGS` | Runs the installer with those options. They are split on whitespace, and run from `/`. |
+| First install, no terminal and no options | Unpacks only, and prints the installer command to run |
+| Upgrade | Runs the installer non-interactively with the existing configuration, and restarts the service |
+| Installer fails | Prints the error. The package still counts as installed. Fix the problem and run the installer again. |
+| `apt remove` | Stops the service, and deletes the binaries, unit and, for the agent, the sudo rules. Managed users lose sudo. |
+| `apt purge` | Also deletes the configuration, and for the controller `/etc/starfish` (database passwords) |
+
+Accounts and groups Starfish created, installed CA certificates and the database are never deleted.
+
+To upgrade, install the new package. Upgrade the controller first, then its agents, with the same `VERSION`. For the controller, use `starfish-controller` in place of `starfish-agent`:
 
 ```sh
-starfish-admin -p 'postgresql:///starfish?host=/var/run/postgresql' user list
+# Latest release.  For a specific one, set it instead: VERSION=v0.7.0
+VERSION=$(basename "$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/jlyonsmith/starfish/releases/latest)")
+curl -fsSLO "https://github.com/jlyonsmith/starfish/releases/download/$VERSION/starfish-agent-$VERSION-$(uname -m).deb"
+sudo apt install "./starfish-agent-$VERSION-$(uname -m).deb"
 ```
 
-Set `STARFISH_DATABASE_URL` to that URL rather than retyping it. (`STARFISH_SQL_SERVER` and `--postgres-server`, the old names, still work.)
-
-You can give administrators working from another machine need a password each instead if you need too. A password in the connection URL is visible in `ps` output to every user on the machine, and goes to\ shell history. All tools take `--password-file` instead, which must be mode `0600`. `starfish-admin` also reads `STARFISH_PASSWORD_FILE`, and takes the database URL from `STARFISH_DATABASE_URL`.
-
-To set a password, do the following:
-
-```sh
-install -m 0600 /dev/null /etc/starfish/db.password
-printf '%s' 'the password' > /etc/starfish/db.password
-
-starfishd --database postgresql://starfishd@db.example.com/starfish \
-    --password-file /etc/starfish/db.password
-```
-
-PostgreSQL `sslmode` defaults to `prefer`, which uses TLS when the server offers it but accepts plaintext and never checks who it is talking to. You can ask for verification explicitly with:
-
-```url
-postgresql://starfishd@db.example.com/starfish?sslmode=verify-full&sslrootcert=system
-```
-
-`sslrootcert` is **required** with `verify-ca` and `verify-full` — the driver does not fall back to `~/.postgresql/root.crt`. Use `system` for the operating system trust store, or a path for an internal CA. Pair it with `hostssl ... scram-sha-256` entries in `pg_hba.conf`, restricted to the addresses the controller and administrators connect from.
-
-To do `refresh` you need to also add the user to the local `starfish-admins` group:
-
-```sh
-groupadd --system starfish-admins
-usermod -aG starfish-admins <USER>
-
-starfishd ... --admin-socket-group starfish-admins
-```
-
-### Using SQLite
-
-For a single controller with no PostgreSQL server to hand, the database can be a SQLite file instead:
-
-```toml
-database_url = "sqlite:///var/lib/starfish/starfish.db"
-```
-
-Use three slashes for an absolute path. `sqlite://starfish.db`, with two, makes `starfish.db` the URL's host rather than its path, and is refused. `sqlite:starfish.db` is a path relative to the working directory. An in-memory database (`sqlite::memory:`) is refused, because the controller and `starfish-admin` are separate processes and would each see their own empty database. So is `--password-file`: SQLite has no passwords.
-
-`sudo ./install-controller.sh --sqlite` sets this up:
-
-- `/var/lib/starfish`, owned by `starfishd` and the admin socket group, mode `2770`. Setgid, so the journal SQLite creates beside the database while an administrator writes to it stays in that group and the controller can still open it.
-- `starfish.db` inside it, mode `0660` under the same owner and group.
-- `ReadWritePaths=-/var/lib/starfish` in `starfishd.service`, the one place the otherwise read-only (`ProtectSystem=strict`) controller can write.
-
-Administrators then need only membership of that group, and run `starfish-admin` on the controller's machine:
-
-```sh
-export STARFISH_DATABASE_URL=sqlite:///var/lib/starfish/starfish.db
-starfish-admin user list
-```
-
-Both tools create a missing database file mode `0600`, and refuse to open one that anyone outside its owner and group can reach, because the `hosts` table holds every agent's key.
-
-**What SQLite gives up** is the least-privilege split the PostgreSQL roles provide. On PostgreSQL the controller can read everything but write only three heartbeat columns, so a compromised controller cannot hand anybody an account. A SQLite file has no roles: the controller can write all of it, and so can every member of the admin group. That includes adding an SSH key or a sudoer to any host. Use PostgreSQL wherever that matters. There is no tool for moving a database between the two.
-
-What Starfish will change on a host is decided by a tag it writes into each
-account's `GECOS` field, `STARFISH-<id>`, where the id is the database's own
-and is the one thing about a user that never changes:
-
-```text
-ada:x:1001:1001:Ada Lovelace,,,,STARFISH-42:/home/ada:/bin/bash
-```
-
-A hyphen rather than a colon because `shadow` refuses `:`, `,` and `=` in any
-`GECOS` field, and for the same reason the tag is written with `chfn`, which
-writes the fields one at a time, rather than `usermod --comment`, which cannot
-write the comma in front of it. The whole field is Starfish's: the full name
-keeps the first field, the room and phone fields are emptied, and the tag has
-the last.
-
-The tag is what makes the following possible:
-
-- **A user removed from the database loses the account**, along with its home
-  directory and anything in it, on the next sync of every host they were on.
-  This is reported as *removed* and logged by the controller as a warning,
-  because it follows from an ordinary edit — taking somebody out of a host
-  group — and is the most destructive thing a sync does.
-- **A user whose alias changes keeps the account.** The tag's id, not the login
-  name, is what an account is recognised by, so the alias change becomes a
-  `usermod --login` and the uid, the home directory and everything in it stay
-  where they are. The account's private group keeps the old name, which nothing
-  depends on.
-- **An account without the tag is not Starfish's to delete.** A local account
-  that no configuration mentions is left alone completely.
-
-An account that a configuration *does* name but that has no tag is adopted:
-tagged, and managed from then on. That is what carries hosts across an upgrade,
-where every existing account predates tagging — but it also means a local
-account whose name happens to collide with a configured alias is taken over,
-its full name and `authorized_keys` overwritten. The agent logs a warning
-naming the account whenever it adopts one, which is the notice that the two
-cases look identical from the host.
-
-Otherwise synchronizing is deliberately additive:
-
-- **Groups are never created or deleted.** They are administered outside Starfish and are expected to exist on the host already; the agent only moves users in and out of them. A group in the configuration that the host does not have is reported as *missing* and logged as a warning by both the agent and the controller, naming the users who are going without the access it was meant to give them — it is not a failure, and everything else in the configuration is still applied.
-- **Group membership is removed**, but only for groups the controller sent. A user in `docker` keeps `docker` even though Starfish knows nothing about it. This is the only way to revoke access, which is why it is the exception.
-- **Sudo is membership of the `starfish-sudo` group**, granted and revoked like any other managed group rather than through a per-user `sudoers.d` file. That group, not Ubuntu's own `sudo`, because managed accounts have **no password at all** — people authenticate with an SSH key — and so could never answer the prompt that the stock `%sudo ALL=(ALL:ALL) ALL` rule demands. `deploy/starfish-sudoers` gives `starfish-sudo` a `NOPASSWD` rule instead. `scripts/install-agent.sh` creates the group. If it is missing, `--sudoer` grants nothing and says so in the log.
-- **`~/.ssh/authorized_keys` is owned outright.** The agent writes a header and exactly the keys in the database, so local edits are overwritten. A user with no keys in the database ends up with a file containing only the header, and loses key based access, so populate `ssh_keys` before rolling agents out.
-- New users are created with `--create-home` and `/bin/bash`, and **no password**. The account is usable over SSH with a key and cannot be logged into with a password at all.
-
-`starfish-sync` runs standard Ubuntu tools: `useradd`, `usermod`, `userdel`, `chfn`, `gpasswd`, `getent` and `id` — no `groupadd`, `groupdel` or `groupmod`, which the agent has no way to reach. Group membership uses `gpasswd`, not `usermod --groups`, because the latter replaces a user's whole supplementary list and would silently drop unmanaged groups.
-
-Agents authenticate with a 16 character alphanumeric key generated by `host add`. Show it again with `host show`, or replace it with `host rekey`, after which that host's agent cannot reconnect until its configuration is updated.
-
-Each heartbeat tells the controller when to expect the next one. The controller records `contacted_at` and `next_heartbeat_at` (the promised interval plus a 60 second grace), capping the interval at an hour so a broken agent cannot declare itself healthy indefinitely. `host list -v` and `host show` report this as `OK`, `Overdue` or `Unknown`.
-
-A disconnected agent reconnects with a backoff that doubles from 1 to 60 seconds. When the controller rejects its key the backoff keeps growing rather than resetting, so a misconfigured host does not hammer the controller — but it does keep trying, so fixing the database is enough to bring it back without logging into the host.
-
-## Development
-
-If you are developing Starfish, this is a breakdown of the steps you'll need to take:
-
-```sh
-brew install sd colima docker
-```
-
-Install Rust with `rustup`.  `clone` the repo. Configure a `colima` VM.  Then:
-
-```sh
-cargo build --release       # binaries land in target/release
-createdb starfish
-```
-
-Then configure a system. `starfish-admin` talks to the database directly, so this works before the controller is running. These commands use its default connection, `postgresql://localhost:5432/starfish`; pass `--database` (or `-p`) for another, such as `sqlite:///tmp/starfish.db` if you would rather not run PostgreSQL at all:
-
-```sh
-starfish-admin init-db
-
-# People
-starfish-admin user add --alias ada --first-name Ada --last-name Lovelace \
-    --email ada@example.com --ssh-key "laptop:ssh-ed25519 AAAAC3Nz..."
-
-# A group of machines
-starfish-admin host-group add --name web
-
-# Who gets an account, with sudo and the Linux groups they belong to
-starfish-admin host-group add-user --name web --alias ada --sudoer \
-    --security-group developers
-
-# A machine.  This prints the key its agent authenticates with.
-starfish-admin host add --hostname web-1 --host-group web
-```
-
-Now start the controller:
-
-```sh
-starfishd --database postgresql://localhost:5432/starfish
-```
-
-Then set `web-1` up, using the key printed by `host add`. The agent runs as a service account rather than as root.
-
-```sh
-adduser --system --group --no-create-home --shell /usr/sbin/nologin starfish
-
-install -o root -g root -m 0755 -D starfish-sync /usr/local/lib/starfish/starfish-sync
-install -o root -g root -m 0755 starfish-agent /usr/local/bin/starfish-agent
-install -o root -g root -m 0440 deploy/starfish-sync.sudoers /etc/sudoers.d/starfish
-
-printf 'controller_url = "ws://starfish.example.com:9600"\nagent_key = "r7FevxIWzpBxVHRd"\n' \
-    > /etc/starfish_agent.conf
-chown root:starfish /etc/starfish_agent.conf && chmod 0640 /etc/starfish_agent.conf
-
-install -o root -g root -m 0644 deploy/starfish-agent.service /etc/systemd/system/
-systemctl enable --now starfish-agent
-```
-
-The agent connects, receives its configuration, and creates the accounts. After changing anything in the database, push it out immediately:
-
-```sh
-starfish-admin refresh                     # every host
-starfish-admin refresh --hostname web-1    # just one
-```
-
-### Testing
-
-Most of the test suite needs nothing external — `starfish_sync` is tested against a fake host, so the synchronization logic, the validation and the wire handling all run anywhere, including macOS.
-
-```sh
-just test           # everything that needs nothing external, including the
-                    # controller end to end against a temporary SQLite file
-just test-db        # the same controller test, against PostgreSQL
-just test-ubuntu    # the privileged helper, against Ubuntu in a container
-just test-systemd   # the agent under systemd, on an Ubuntu VM
-just test-all       # all of them
-```
-
-**`test-db`** starts the real `starfishd` binary and drives it as both an agent and the admin tool. It **drops and recreates** the database you point it at, so use one kept for testing. Without `STARFISH_TEST_DATABASE_URL` the same test runs as part of `just test`, against a SQLite file in the temporary directory that it deletes afterwards.
-
-**`test-ubuntu`** runs `starfish-sync` as root inside `ubuntu:24.04`, which is the only way to test the half that actually changes a host: the unit tests use a fake, and macOS has no `useradd` or `getent`. It builds the image from `docker/Dockerfile.test`, installing the binaries and the real `deploy/starfish-sync.sudoers` exactly as the README describes, then checks against `getent`, `id` and `stat` that
-
-- a user is created with the right home, shell and full name, and lands in the right groups,
-- `~/.ssh/authorized_keys` ends up `ada:ada` mode `600` inside a `.ssh` at `700`,
-- a second run reports everything `Unchanged`,
-- sudo is granted and revoked through the `sudo` group,
-- a group the controller never sent survives, while membership of one it did send is removed,
-- a system account and a name that would be read as an option are both refused, and nothing acquires uid 0,
-- and the sudoers rule works: the unprivileged `starfish` account can run `starfish-sync` through `sudo -n`, and cannot run `useradd`.
-
-Any Docker will do; it is developed against [colima](https://github.com/abiosoft/colima). The image builds the Linux binaries in a `rust` stage, because cross compiling from macOS needs a linker that is not installed by default. The first build takes a few minutes; afterwards a cargo cache mount keeps it quick.
-
-**`test-systemd`** goes one step further, into a [Lima](https://lima-vm.io) VM running real Ubuntu with real systemd. It runs `scripts/install-agent.sh` — the same script the agent package ships and runs, so the installer cannot drift from what it is meant to do — runs the controller on the Mac, and then checks that the unit starts, that the agent is unprivileged inside its sandbox, and that a real account appears in the VM. That last part exercises the whole chain at once: systemd sandbox, agent, sudo, helper, `useradd`.
-
-It also pins the three sandbox settings that must stay *off*. The helper is a child of the agent's unit and inherits its mount namespace, so `ProtectHome=yes`, `ProtectSystem=strict` and `NoNewPrivileges=yes` each look like an improvement and each silently break account management.
-
-The VM is created on first use and left running afterwards; remove it with `limactl delete -f starfish-test`.
-
-### Releasing
-
-`just release [incrPatch|incrMinor|incrMajor]` drives the version from `version.json5` into the three binary crates with `stampver`, runs `test-all`, tags and pushes, and then cross compiles both Linux targets. Do not hand-edit those version fields.
-
-```sh
-just build-macos          # aarch64-apple-darwin, a native build
-just build-linux-arm64    # aarch64-unknown-linux-gnu, in Docker
-just build-linux-amd64    # x86_64-unknown-linux-gnu, in Docker
-just build-all            # all three
-
-just release              # version, test, tag, push, build
-just bundle               # the four .deb packages, into scratch/publish
-just publish              # upload them to a draft GitHub release
-```
-
-The two Linux targets build inside `docker/Dockerfile.build` on a local Colima VM, and so do the packages, because macOS has no `dpkg-deb`; `aarch64-apple-darwin` is a plain native build, because cross compiling to Darwin would need the macOS SDK in the container.
-
-`just publish` leaves the release a **draft**, with placeholder notes. Write the notes on GitHub and publish it there. Running it again re-uploads the packages over the existing ones, so a rebuild can be pushed to a draft that is already open.
-
-## Known limitations
-
-- **The schema is created, not migrated.** `starfishd` creates it on first run and skips that on later runs, but a model change after the first run needs the tables updated separately. Toasty has a `migration` feature that is not enabled here.
-- **There is no HTTPS endpoint.** Agents get their configuration over the WebSocket only.
-- **Nothing acts on an overdue host.** The controller records when a heartbeat was due and `host list` will show it as overdue, but you have to look; there is no alerting.
+### Host status
+
+Each heartbeat tells the controller when to expect the next one. `starfish-admin host list` and `host show` report each host's health as `OK`, `Overdue` (a heartbeat is more than 60 seconds late) or `Unknown` (never connected). Nothing alerts you to an overdue host.
+
+A disconnected agent retries with a delay that doubles from 1 to 60 seconds, including when its key is rejected. Fixing the key in the database is enough to bring it back.
+
+### Files
+
+| Path | What |
+| --- | --- |
+| `/usr/local/bin/starfishd`, `/usr/local/bin/starfish-admin` | Controller and admin tool |
+| `/etc/starfishd.conf` | Controller configuration |
+| `/etc/starfish/` | Database passwords, and TLS files the installer copied |
+| `/var/lib/starfish/starfish.db` | SQLite database |
+| `/usr/local/bin/starfish-agent` | Agent, run as the `starfish` account |
+| `/usr/local/lib/starfish/starfish-sync` | Helper that changes the host, run as root through sudo |
+| `/etc/sudoers.d/starfish` | Lets the `starfish` account run the helper |
+| `/etc/sudoers.d/starfish-sudo` | Password-less sudo for `starfish-sudo` |
+| `/etc/starfish_agent.conf` | Agent configuration |
+| `/usr/local/share/ca-certificates/` | CA certificates the agent installer added |
+
+### Limitations
+
+- The database schema is created once and never migrated. A schema change needs the tables updated by hand.
+- Passwords cannot be set.
+- Starfish runs only on Ubuntu and Debian.

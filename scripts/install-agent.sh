@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Installs the Starfish agent on an Ubuntu host, as the Quick start section of
-# the README describes: an unprivileged service account, the privileged helper
-# owned by root, and one sudo rule joining them.
+# Installs the Starfish agent on an Ubuntu host: an unprivileged service
+# account, the privileged helper owned by root, and one sudo rule joining them.
+# DEVELOPER.md, under "The privilege split", explains why it is laid out so.
 #
 # The binaries and the deployment files are expected beside this script, which
 # is how the release archive is laid out:

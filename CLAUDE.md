@@ -5,9 +5,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Project
 
 `starfish` synchronizes user accounts from a PostgreSQL or SQLite database onto Ubuntu hosts. A
-Rust 2024-edition Cargo workspace of six crates. `README.md` is the reference for
-deployment, configuration tables, and the security rationale — read it before changing
-anything to do with privileges, TLS, or database roles.
+Rust 2024-edition Cargo workspace of six crates. `README.md` is the user's
+quickstart and reference: installation, TLS, administration, configuration tables.
+`DEVELOPER.md` holds the build, test and release steps and the design rationale — read
+it before changing anything to do with privileges, TLS, or database roles, and keep the
+README free of implementation detail.
 
 ## Commands
 
