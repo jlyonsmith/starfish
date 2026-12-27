@@ -86,7 +86,7 @@ async fn list(db: &mut Db) -> anyhow::Result<()> {
         let mut group_names = Vec::<String>::new();
         let host_groups = user.host_groups.get();
 
-        for host_group in &*host_groups {
+        for host_group in host_groups {
             group_names.push(host_group.name.clone());
         }
 
@@ -185,12 +185,7 @@ async fn show(db: &mut Db, alias: &str) -> anyhow::Result<()> {
         rows.push(UserHostGroupRow {
             host_group: host_group_user.host_group.get().name.clone(),
             num_security_groups: host_group_user.security_groups.len(),
-            security_groups: host_group_user
-                .security_groups
-                .iter()
-                .map(|g| g.clone())
-                .collect::<Vec<String>>()
-                .join(", "),
+            security_groups: host_group_user.security_groups.join(", "),
             sudoer: if host_group_user.is_sudoer {
                 "Yes"
             } else {
