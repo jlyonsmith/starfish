@@ -70,7 +70,10 @@ Usage: install-controller.sh [options]
   --listen ADDR:PORT       address to serve agents on (default: 0.0.0.0:9600)
   --tls-cert PATH          PEM certificate chain, to serve wss://
   --tls-key PATH           PEM private key matching the certificate
-                           Both are left where they are, and only copied into
+                           A relative path is looked for in the working
+                           directory, then in the home directory of the user
+                           running sudo; ~/ means that home too.  Both are
+                           left where they are, and only copied into
                            /etc/starfish when the service account cannot read
                            them there.
   --admin-socket-group G   group allowed to run `starfish-admin refresh`
@@ -178,6 +181,130 @@ prompt() {
 }
 
 gen_password() { openssl rand -base64 32 | tr -d '=+/' | cut -c1-32; }
+
+# --- finding files the user names --------------------------------------------
+#
+# Run from `apt install`, this script starts in /, not where the user is, so a
+# bare file name means nothing and a typed ~ is not expanded by `read`.  A path
+# is therefore looked for relative to the working directory and then to the
+# home directory of whoever ran sudo, which is where an uploaded file lands.
+
+invoking_home() {
+    getent passwd "${SUDO_USER:-${USER:-root}}" | cut -d: -f6
+}
+
+# Prints the absolute path of the file RAW names, or returns 1.  Accepts
+# surrounding whitespace and quotes, as a pasted or dragged path has, and ~/.
+resolve_file() {
+    local raw=$1 home path=""
+
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    case $raw in
+        \"*\"|\'*\') raw=${raw:1:${#raw}-2} ;;
+    esac
+    [ -n "$raw" ] || return 1
+
+    home=$(invoking_home)
+    case $raw in
+        "~/"*) path="$home/${raw#\~/}" ;;
+        /*)    path=$raw ;;
+        *)     path="$PWD/$raw"
+               [ -f "$path" ] || [ -z "$home" ] || path="$home/$raw" ;;
+    esac
+
+    [ -f "$path" ] || return 1
+    readlink -f -- "$path"
+}
+
+# Explains, on stderr, that WHAT (named RAW) was not found: where it was looked
+# for, and the files of that KIND (cert or key) that are there instead.
+explain_missing() {
+    local what=$1 raw=$2 kind=$3 home places patterns
+    home=$(invoking_home)
+
+    if [ "$kind" = cert ]; then
+        patterns=(-name '*.crt' -o -name '*.pem' -o -name '*.cer')
+    else
+        patterns=(-name '*.key' -o -name '*.pem')
+    fi
+
+    places=$PWD
+    [ -z "$home" ] || [ "$home" = "$PWD" ] || places="$PWD or $home"
+    printf '  no %s at %s (looked in %s)\n' "$what" "$raw" "$places" >&2
+
+    local found
+    found=$({
+        find "$PWD" -maxdepth 1 -type f \( "${patterns[@]}" \) 2> /dev/null
+        [ -z "$home" ] || find "$home" -maxdepth 2 -not -path '*/.*' \
+            -type f \( "${patterns[@]}" \) 2> /dev/null
+    } | sort -u | head -10)
+
+    if [ -n "$found" ]; then
+        printf '  these look like one:\n' >&2
+        printf '%s\n' "$found" | sed 's/^/    /' >&2
+    fi
+}
+
+# Prints what is wrong with PATH as the certificate (KIND cert), or as the key
+# for TLS_CERT (KIND key), or nothing when it will do.  Checked here because
+# the controller would otherwise start, fail on the file, and restart forever.
+tls_problem() {
+    local kind=$1 path=$2
+    command -v openssl > /dev/null || return 0
+
+    if [ "$kind" = cert ]; then
+        openssl x509 -noout -in "$path" 2> /dev/null \
+            || echo "$path is not a PEM certificate"
+        return 0
+    fi
+
+    # An empty -passin makes a key with a passphrase fail rather than prompt;
+    # the controller has no way to supply one either.
+    if ! openssl pkey -noout -passin pass: -in "$path" 2> /dev/null; then
+        echo "$path is not a PEM private key, or is protected by a passphrase"
+    elif [ -n "$TLS_CERT" ] \
+        && [ "$(openssl x509 -noout -pubkey -in "$TLS_CERT" 2> /dev/null)" \
+            != "$(openssl pkey -pubout -passin pass: -in "$path" 2> /dev/null)" ]; then
+        echo "$path is not the key for $TLS_CERT"
+    fi
+}
+
+# Asks for a file of KIND until it is found and usable, or the answer is
+# blank, and stores its absolute path in VAR.  Tab completes from the
+# directory a relative answer would be looked for in first that is not /.
+ask_file() {
+    local var=$1 question=$2 kind=$3 what=$4 answer path problem dir home
+    home=$(invoking_home)
+    dir=$PWD
+    [ "$dir" != / ] || [ -z "$home" ] || dir=$home
+
+    while true; do
+        answer=""
+        pushd "$dir" > /dev/null
+        read -e -r -p "$question: " answer || true
+        popd > /dev/null
+
+        if [ -z "${answer//[[:space:]]/}" ]; then
+            printf -v "$var" '%s' ""
+            return
+        fi
+
+        if ! path=$(resolve_file "$answer"); then
+            explain_missing "$what" "$answer" "$kind"
+            continue
+        fi
+
+        problem=$(tls_problem "$kind" "$path")
+        if [ -n "$problem" ]; then
+            printf '  %s\n' "$problem" >&2
+            continue
+        fi
+
+        printf -v "$var" '%s' "$path"
+        return
+    done
+}
 
 # Whether the controller could actually open a file at this path.  Being
 # readable by the service account is most of it, but the unit also sets
@@ -287,12 +414,13 @@ fi
 if [ -z "$TLS_CERT" ] && [ "$INTERACTIVE" -eq 1 ]; then
     printf '\n  Without a certificate the controller serves plain ws://, and agent\n'
     printf '  traffic (including configuration) crosses the network in the clear.\n'
-    read -r -p "  PEM certificate chain (blank for plain ws://): " TLS_CERT || true
-    TLS_CERT=$(printf '%s' "$TLS_CERT" | tr -d '[:space:]')
+    printf '  A relative path is looked for in %s, then in %s;\n' "$PWD" "$(invoking_home)"
+    printf '  Tab completes it.\n'
+    ask_file TLS_CERT "  PEM certificate chain (blank for plain ws://)" cert certificate
 
     if [ -n "$TLS_CERT" ]; then
-        read -r -p "  PEM private key: " TLS_KEY || true
-        TLS_KEY=$(printf '%s' "$TLS_KEY" | tr -d '[:space:]')
+        ask_file TLS_KEY "  PEM private key" key key
+        [ -n "$TLS_KEY" ] || fail "a TLS certificate and key are needed together, or neither"
     fi
 fi
 
@@ -312,8 +440,19 @@ fi
 if [ -n "$TLS_CERT" ] || [ -n "$TLS_KEY" ]; then
     [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ] \
         || fail "a TLS certificate and key are needed together, or neither"
-    [ -f "$TLS_CERT" ] || fail "no such certificate: $TLS_CERT"
-    [ -f "$TLS_KEY" ] || fail "no such key: $TLS_KEY"
+
+    # Resolved to absolute paths, which is also what goes in the configuration.
+    raw=$TLS_CERT
+    TLS_CERT=$(resolve_file "$raw") \
+        || { explain_missing certificate "$raw" cert; fail "no such certificate: $raw"; }
+    raw=$TLS_KEY
+    TLS_KEY=$(resolve_file "$raw") \
+        || { explain_missing key "$raw" key; fail "no such key: $raw"; }
+
+    problem=$(tls_problem cert "$TLS_CERT")
+    [ -z "$problem" ] || fail "$problem"
+    problem=$(tls_problem key "$TLS_KEY")
+    [ -z "$problem" ] || fail "$problem"
 fi
 
 # `prefer` encrypts when the server offers it but never checks who answered, so

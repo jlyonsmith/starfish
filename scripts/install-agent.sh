@@ -76,6 +76,38 @@ changed() { CHANGES=$((CHANGES + 1)); printf '  \033[33mchanged\033[0m  %s\n' "$
 same()    { printf '  ok       %s\n' "$*"; }
 fail()    { printf '\n\033[31mFAILED:\033[0m %s\n' "$*" >&2; exit 1; }
 
+# Run from `apt install`, this script starts in /, not where the user is, so a
+# relative path is looked for in the working directory and then in the home
+# directory of whoever ran sudo, which is where an uploaded file lands.  ~/
+# means that home too, since `read` does not expand it.
+invoking_home() {
+    getent passwd "${SUDO_USER:-${USER:-root}}" | cut -d: -f6
+}
+
+# Prints the absolute path of the file RAW names, or returns 1.  Accepts
+# surrounding whitespace and quotes, as a pasted or dragged path has.
+resolve_file() {
+    local raw=$1 home path=""
+
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    case $raw in
+        \"*\"|\'*\') raw=${raw:1:${#raw}-2} ;;
+    esac
+    [ -n "$raw" ] || return 1
+
+    home=$(invoking_home)
+    case $raw in
+        "~/"*) path="$home/${raw#\~/}" ;;
+        /*)    path=$raw ;;
+        *)     path="$PWD/$raw"
+               [ -f "$path" ] || [ -z "$home" ] || path="$home/$raw" ;;
+    esac
+
+    [ -f "$path" ] || return 1
+    readlink -f -- "$path"
+}
+
 # Installs SRC at DEST unless an identical file is already there with the same
 # owner and mode.  Returns 0 when it wrote something, so callers can tell
 # whether a reload is needed.
@@ -180,7 +212,12 @@ case $CONTROLLER_URL in
     wss://*)
         if [ -z "$CA_CERT" ] && [ "$INTERACTIVE" -eq 1 ]; then
             printf 'Internal CA certificate to trust: a file, or an https:// URL\n'
-            read -r -p "(blank if publicly signed): " CA_CERT
+            # Tab completes from the user's home when the working directory is /.
+            ca_dir=$PWD
+            [ "$ca_dir" != / ] || ca_dir=$(invoking_home)
+            pushd "${ca_dir:-/}" > /dev/null
+            read -e -r -p "(blank if publicly signed): " CA_CERT || true
+            popd > /dev/null
             CA_CERT=$(printf '%s' "$CA_CERT" | tr -d '[:space:]')
         fi
         ;;
@@ -216,10 +253,9 @@ case $CA_CERT in
         fail "a CA certificate can only be downloaded over https://, not $CA_CERT"
         ;;
     *)
-        [ -f "$CA_CERT" ] \
-            || fail "no such CA certificate: $CA_CERT (relative to $(pwd))"
-        CA_SRC=$CA_CERT
-        CA_NAME=$(basename "$CA_CERT")
+        CA_SRC=$(resolve_file "$CA_CERT") \
+            || fail "no such CA certificate: $CA_CERT (looked in $PWD and $(invoking_home))"
+        CA_NAME=$(basename "$CA_SRC")
         ;;
 esac
 

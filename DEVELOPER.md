@@ -146,7 +146,7 @@ just publish                                   # upload to a draft GitHub releas
 
 A package is a carrier for its installer. It stages the binaries, units, sudoers files and install script in `/usr/lib/starfish-{agent,controller}`, and `postinst` runs the script from there. The script copies everything to the paths the units and sudoers rules name, the same as a manual install. dpkg does not own those copies, so `postrm` deletes them.
 
-`postinst` runs the script `--non-interactive` when the configuration file exists, interactively when there is a terminal, and with `STARFISH_INSTALL_ARGS` otherwise. It never fails, because a failed `postinst` leaves dpkg half-configured. dpkg runs it from `/`, so relative paths only work when the script is run by hand.
+`postinst` runs the script `--non-interactive` when the configuration file exists, interactively when there is a terminal, and with `STARFISH_INSTALL_ARGS` otherwise. It never fails, because a failed `postinst` leaves dpkg half-configured. dpkg runs it from `/`, so the installers look for a relative path (or `~/`) in the working directory and then in the home directory of `$SUDO_USER`, and read paths with readline so Tab completes from there.
 
 The installers are convergent. Every file is compared before it is written, and the service restarts only when its configuration, unit or binary changed. A second run reports nothing changed.
 

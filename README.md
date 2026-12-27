@@ -114,7 +114,7 @@ Use this for an internal name, or when you don't want a public certificate. Ever
        -out server.crt -days 825 -extfile server.ext
    ```
 
-3. Copy `server.crt` and `server.key` to the controller and give their paths when installing. The installer copies them into `/etc/starfish`, because the controller cannot read files under `/home`. To replace them later, run the installer again with `--tls-cert` and `--tls-key`.
+3. Copy `server.crt` and `server.key` to your home directory on the controller and give their names when installing; a relative path is looked for in your home directory, and Tab completes it. The installer copies them into `/etc/starfish`, because the controller cannot read files under `/home`. To replace them later, run the installer again with `--tls-cert` and `--tls-key`.
 
 4. Make `ca.crt` available to the agents. Either copy it to each host, or publish it at an `https://` URL, for example behind Cloudflare. It is a public certificate, not a secret. Note its fingerprint, which the agent installer prints for you to compare:
 
@@ -345,7 +345,7 @@ Both installers are in `/usr/lib/starfish-controller` and `/usr/lib/starfish-age
 | `--sql-host`, `--sql-port`, `--sql-database` | PostgreSQL server and database (defaults: `localhost`, `5432`, `starfish`) |
 | `--superuser NAME` | PostgreSQL superuser to create the database with (default `postgres`). A remote one is asked for its password, or reads `PGPASSWORD`. |
 | `--listen ADDR:PORT` | Address to serve agents on |
-| `--tls-cert PATH`, `--tls-key PATH` | Certificate chain and key for `wss://` |
+| `--tls-cert PATH`, `--tls-key PATH` | Certificate chain and key for `wss://`. A relative path or `~/` is looked for in the working directory, then in the home directory of the user running `sudo`. |
 | `--admin-socket-group G` | Admin group, or `-` for none |
 | `--log-level LEVEL` | Controller log level |
 | `--skip-database` | Leave the database alone |

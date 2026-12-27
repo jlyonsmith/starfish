@@ -215,7 +215,8 @@ coverage either script has.
   when the configuration file already exists (an upgrade), interactively with a
   terminal, and otherwise only prints how to run it, unless `STARFISH_INSTALL_ARGS`
   supplies options. It never fails the package, which would leave dpkg half-configured.
-  `dpkg` runs it from `/`, so relative paths only work when the script is run by hand.
+  `dpkg` runs it from `/`, so `resolve_file` in both installers looks for a relative
+  path (or `~/`) in the working directory and then in `$SUDO_USER`'s home.
 - **`--ca-cert` takes a path or an `https://` URL**, downloaded with `curl --location`
   but `--proto-redir '=https'`, and checked to be PEM (a CDN challenge page is a 200).
   The TLS certificate and key for the controller are local files only.

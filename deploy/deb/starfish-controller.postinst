@@ -13,7 +13,8 @@
 #           apt install ./starfish-controller-v1.0.0-x86_64.deb
 #
 #     It is split on whitespace, which none of the values it takes contain.
-#     dpkg runs this from /, so --tls-cert and --tls-key must be absolute.
+#     dpkg runs this from /, so a relative --tls-cert or --tls-key is looked
+#     for in the home directory of the user running sudo.
 #
 # A failure is reported and does not fail the package: the files are in place,
 # and leaving dpkg half-configured would only get in the way of fixing it.
