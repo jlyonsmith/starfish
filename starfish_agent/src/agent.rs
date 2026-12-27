@@ -113,7 +113,10 @@ impl Agent {
                 // this host, so retrying every second would do nothing but
                 // hammer the controller until somebody notices.
                 Ok(Outcome::Rejected) => {}
-                Err(err) => log::warn!("Disconnected from the controller: {err:#}"),
+                Err(err) => log::warn!(
+                    "Disconnected from the controller: {}",
+                    starfish_msg::error_chain(err.as_ref())
+                ),
             }
 
             log::debug!("Reconnecting in {delay:?}");
@@ -310,12 +313,16 @@ impl Agent {
         let report = match outcome {
             Ok(report) => report,
             Err(err) => {
-                log::error!("Unable to apply generation {}: {err:#}", config.generation);
+                log::error!(
+                    "Unable to apply generation {}: {}",
+                    config.generation,
+                    starfish_msg::error_chain(err.as_ref())
+                );
 
                 // The controller is told which host could not be configured and
                 // why, rather than simply hearing nothing back. Whoever is
                 // reading its log is the person who can fix this.
-                failure_report(&config, &format!("{err:#}"))
+                failure_report(&config, &starfish_msg::error_chain(err.as_ref()))
             }
         };
 

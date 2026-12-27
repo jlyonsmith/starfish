@@ -46,7 +46,10 @@ pub async fn serve<S>(
     };
 
     if let Err(err) = run(controller, ws, peer, cancel).await {
-        log::warn!("Agent connection from {peer} ended: {err:#}");
+        log::warn!(
+            "Agent connection from {peer} ended: {}",
+            starfish_msg::error_chain(err.as_ref())
+        );
     }
 }
 

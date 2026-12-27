@@ -9,11 +9,13 @@
 mod admin;
 mod agent;
 mod agent_key;
+mod chain;
 pub mod frame;
 
 pub use admin::*;
 pub use agent::*;
 pub use agent_key::AgentKey;
+pub use chain::error_chain;
 
 use serde::{Serialize, de::DeserializeOwned};
 
