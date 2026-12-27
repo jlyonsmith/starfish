@@ -1,0 +1,63 @@
+#!/bin/bash
+# Runs /usr/lib/starfish-agent/install-agent.sh, which does the real work.
+#
+#   - An upgrade (the configuration already exists) re-runs it non-interactively,
+#     so it reuses the controller URL and key and restarts the agent only if the
+#     binaries or the unit changed.
+#   - A first install with a terminal runs it interactively.
+#   - STARFISH_INSTALL_ARGS, if set, is passed to it as its options, for an
+#     unattended first install:
+#
+#       sudo STARFISH_INSTALL_ARGS="--controller-url wss://... --agent-key ..." \
+#           apt install ./starfish-agent-v1.0.0-aarch64.deb
+#
+#     It is split on whitespace, which none of the values it takes contain.
+#     dpkg runs this from /, so a --ca-cert path in it must be absolute.
+#
+# A failure is reported and does not fail the package: the files are in place,
+# and leaving dpkg half-configured would only get in the way of fixing it.
+set -e
+
+LIB=/usr/lib/starfish-agent
+CONF=/etc/starfish_agent.conf
+INSTALLER="$LIB/install-agent.sh"
+
+[ "$1" = "configure" ] || exit 0
+
+args=()
+[ -z "${STARFISH_INSTALL_ARGS:-}" ] || read -r -a args <<< "$STARFISH_INSTALL_ARGS"
+
+have_tty() {
+    [ -t 0 ] && [ -t 1 ] && [ "${DEBIAN_FRONTEND:-}" != "noninteractive" ]
+}
+
+if [ -f "$CONF" ]; then
+    args+=(--non-interactive)
+elif have_tty; then
+    :
+elif [ "${#args[@]}" -gt 0 ]; then
+    args+=(--non-interactive)
+else
+    cat <<EOF
+
+The Starfish agent is unpacked but not configured, because there is no
+terminal to ask for the controller URL and agent key.  Configure it with:
+
+    sudo $INSTALLER
+
+EOF
+    exit 0
+fi
+
+if ! "$INSTALLER" "${args[@]}"; then
+    cat >&2 <<EOF
+
+The Starfish agent is unpacked but its installer failed; see above.  Fix the
+problem and run it again with:
+
+    sudo $INSTALLER
+
+EOF
+fi
+
+exit 0

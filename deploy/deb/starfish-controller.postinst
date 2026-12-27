@@ -1,0 +1,64 @@
+#!/bin/bash
+# Runs /usr/lib/starfish-controller/install-controller.sh, which does the real
+# work.
+#
+#   - An upgrade (the configuration already exists) re-runs it non-interactively,
+#     so it reuses the database, listener and TLS settings, and restarts the
+#     controller only if the binaries, the unit or the configuration changed.
+#   - A first install with a terminal runs it interactively.
+#   - STARFISH_INSTALL_ARGS, if set, is passed to it as its options, for an
+#     unattended first install:
+#
+#       sudo STARFISH_INSTALL_ARGS="--sqlite --admin-socket-group starfish-admins" \
+#           apt install ./starfish-controller-v1.0.0-x86_64.deb
+#
+#     It is split on whitespace, which none of the values it takes contain.
+#     dpkg runs this from /, so --tls-cert and --tls-key must be absolute.
+#
+# A failure is reported and does not fail the package: the files are in place,
+# and leaving dpkg half-configured would only get in the way of fixing it.
+set -e
+
+LIB=/usr/lib/starfish-controller
+CONF=/etc/starfishd.conf
+INSTALLER="$LIB/install-controller.sh"
+
+[ "$1" = "configure" ] || exit 0
+
+args=()
+[ -z "${STARFISH_INSTALL_ARGS:-}" ] || read -r -a args <<< "$STARFISH_INSTALL_ARGS"
+
+have_tty() {
+    [ -t 0 ] && [ -t 1 ] && [ "${DEBIAN_FRONTEND:-}" != "noninteractive" ]
+}
+
+if [ -f "$CONF" ]; then
+    args+=(--non-interactive)
+elif have_tty; then
+    :
+elif [ "${#args[@]}" -gt 0 ]; then
+    args+=(--non-interactive)
+else
+    cat <<EOF
+
+The Starfish controller is unpacked but not configured, because there is no
+terminal to ask about the database and TLS.  Configure it with:
+
+    sudo $INSTALLER
+
+EOF
+    exit 0
+fi
+
+if ! "$INSTALLER" "${args[@]}"; then
+    cat >&2 <<EOF
+
+The Starfish controller is unpacked but its installer failed; see above.  Fix
+the problem and run it again with:
+
+    sudo $INSTALLER
+
+EOF
+fi
+
+exit 0

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Stops the agent before its package goes away.  An upgrade leaves it running:
+# the new package's postinst restarts it if anything it runs changed.
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            systemctl disable --now starfish-agent > /dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+exit 0

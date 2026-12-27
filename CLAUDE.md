@@ -27,7 +27,7 @@ just test-db                    # controller against PostgreSQL (see below)
 just test-ubuntu                # privileged helper against ubuntu:24.04 in Docker
 just test-systemd               # agent under systemd in a Lima VM
 just test-all
-just bundle                     # release archives into scratch/publish
+just bundle                     # release .deb packages into scratch/publish
 just publish                    # upload them to a draft GitHub release
 ```
 
@@ -48,9 +48,12 @@ the compiler and without which `ring` — the one crate here that compiles C —
 against the wrong `/usr/include`.
 
 `just release` runs `test-all` and then cross compiles both Linux targets, so it needs
-Docker, a Lima VM and a local PostgreSQL all working. `just bundle` builds the archives
+Docker, a Lima VM and a local PostgreSQL all working. `just bundle` builds the `.deb`
+packages (`scripts/build-deb.sh`, run in the build image because macOS has no `dpkg-deb`)
 from whatever is already in `target/<triple>/release` and uploads nothing; `just publish`
-sends them to a **draft** GitHub release whose notes are written by hand.
+sends them to a **draft** GitHub release whose notes are written by hand. Package names
+use `aarch64`/`x86_64` and the `v`-prefixed tag; only the control file uses Debian's
+`arm64`/`amd64`.
 
 ## Architecture
 
@@ -195,12 +198,25 @@ starfish_admin ──writes──> PostgreSQL <──reads── starfishd ─�
 ### Deployment
 
 `scripts/install-agent.sh` and `scripts/install-controller.sh` are the shipped installers,
-one per release archive, and both assume their binaries and deployment files sit beside
+one per release package, and both assume their binaries and deployment files sit beside
 them. They are convergent: every file is compared before it is written and the service is
-restarted only when something it reads changed, so a second run reports nothing changed.
+restarted only when something it reads or runs changed, so a second run reports nothing
+changed and an upgrade's new binary does restart it.
 `just test-systemd` runs the *agent* installer rather than a copy of it, which is the only
 coverage either script has.
 
+- **The `.deb` is a carrier for the installer, not a replacement for it.** It stages
+  everything flat in `/usr/lib/starfish-{agent,controller}` and `postinst`
+  (`deploy/deb/`) runs the script from there, which copies to the paths the units and
+  the sudoers rule name, exactly as a hand install does. `dpkg` therefore does not own
+  those copies; `postrm` deletes them. `postinst` runs the script `--non-interactive`
+  when the configuration file already exists (an upgrade), interactively with a
+  terminal, and otherwise only prints how to run it, unless `STARFISH_INSTALL_ARGS`
+  supplies options. It never fails the package, which would leave dpkg half-configured.
+  `dpkg` runs it from `/`, so relative paths only work when the script is run by hand.
+- **`--ca-cert` takes a path or an `https://` URL**, downloaded with `curl --location`
+  but `--proto-redir '=https'`, and checked to be PEM (a CDN challenge page is a 200).
+  The TLS certificate and key for the controller are local files only.
 - **The controller's socket is not where its default says.** `/run` is root-only, so
   `starfishd.service` uses `RuntimeDirectory=starfishd` and the config points
   `admin_socket` at `/run/starfishd/starfishd.sock`; `deploy/starfishd.tmpfiles` symlinks

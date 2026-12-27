@@ -1,0 +1,33 @@
+#!/bin/sh
+# install-agent.sh copies everything out of /usr/lib/starfish-agent, so dpkg
+# does not know about those copies; they are removed here.
+#
+# The sudo rules go with the helper: a rule for a binary that no longer exists
+# is harmless, but nobody should keep root through a package they removed.
+# That includes the starfish-sudo grant, so managed users lose sudo too.
+#
+# Left alone: the starfish account and starfish-sudo group, any CA certificate
+# that was installed, and every account Starfish created.  Purging also removes
+# the configuration, which holds the agent key.
+set -e
+
+case "$1" in
+    remove|purge)
+        rm -f /usr/local/bin/starfish-agent \
+            /usr/local/lib/starfish/starfish-sync \
+            /etc/sudoers.d/starfish \
+            /etc/sudoers.d/starfish-sudo \
+            /etc/systemd/system/starfish-agent.service
+        rmdir /usr/local/lib/starfish 2> /dev/null || true
+
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+esac
+
+if [ "$1" = "purge" ]; then
+    rm -f /etc/starfish_agent.conf
+fi
+
+exit 0

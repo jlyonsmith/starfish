@@ -7,7 +7,10 @@
 # is how the release archive is laid out:
 #
 #   starfish-agent  starfish-sync  starfish-agent.service
-#   starfish-sync.sudoers  install-agent.sh
+#   starfish-sync.sudoers  starfish-sudoers  install-agent.sh
+#
+# The .deb packages stage them that way in /usr/lib/starfish-agent and run this
+# script from there as their postinst.
 #
 # Safe to run again.  Everything is compared before it is written, so a second
 # run on a correctly configured host changes nothing and does not restart the
@@ -41,7 +44,8 @@ Usage: install-agent.sh [options]
   --agent-key KEY        the 16 character key `starfish-admin host add` printed
   --heartbeat-secs N     seconds between heartbeats (default: the agent's, 300)
   --log-level LEVEL      error, warn, info, debug or trace (default: info)
-  --ca-cert PATH         internal CA to trust, for a wss:// controller
+  --ca-cert PATH|URL     internal CA to trust, for a wss:// controller: a
+                         PEM file, or an https:// URL to download it from
   --non-interactive      never prompt; fail if a required value is missing
   -h, --help             this message
 
@@ -175,16 +179,80 @@ case $CONTROLLER_URL in
         ;;
     wss://*)
         if [ -z "$CA_CERT" ] && [ "$INTERACTIVE" -eq 1 ]; then
-            read -r -p "Internal CA certificate to trust (blank if publicly signed): " CA_CERT
+            printf 'Internal CA certificate to trust: a file, or an https:// URL\n'
+            read -r -p "(blank if publicly signed): " CA_CERT
             CA_CERT=$(printf '%s' "$CA_CERT" | tr -d '[:space:]')
         fi
         ;;
 esac
 
-[ -z "$CA_CERT" ] || [ -f "$CA_CERT" ] || fail "no such CA certificate: $CA_CERT"
+# Resolved now, before anything on the host changes, so a bad path or a failed
+# download stops the run here.  CA_SRC is the file to install and CA_NAME what
+# to call it in the trust store.
+CA_SRC=""
+CA_NAME=""
+
+case $CA_CERT in
+    "") ;;
+    https://*)
+        command -v curl > /dev/null || fail "curl is not installed (apt install curl)"
+
+        CA_SRC=$(mktemp)
+        trap 'rm -f "$CA_SRC"' EXIT
+
+        # --location follows the redirects a CDN such as Cloudflare puts in
+        # front of the file; --proto-redir refuses any that would drop to
+        # plain http, where the certificate could be swapped in transit.
+        curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --max-redirs 10 \
+            --connect-timeout 15 --max-time 60 \
+            --output "$CA_SRC" "$CA_CERT" \
+            || fail "unable to download the CA certificate from $CA_CERT"
+
+        CA_NAME=${CA_CERT%%[?#]*}
+        CA_NAME=${CA_NAME##*/}
+        ;;
+    *://*)
+        fail "a CA certificate can only be downloaded over https://, not $CA_CERT"
+        ;;
+    *)
+        [ -f "$CA_CERT" ] \
+            || fail "no such CA certificate: $CA_CERT (relative to $(pwd))"
+        CA_SRC=$CA_CERT
+        CA_NAME=$(basename "$CA_CERT")
+        ;;
+esac
+
+if [ -n "$CA_SRC" ]; then
+    # A download can succeed and still not be a certificate: a CDN's challenge
+    # or error page is served with a 200 too.  update-ca-certificates would
+    # skip such a file without complaint, and the agent would fail later.
+    grep -q -- '-----BEGIN CERTIFICATE-----' "$CA_SRC" \
+        || fail "$CA_CERT is not a PEM certificate"
+
+    if command -v openssl > /dev/null; then
+        openssl x509 -noout -in "$CA_SRC" 2> /dev/null \
+            || fail "$CA_CERT is not a PEM certificate openssl can read"
+        CA_FINGERPRINT=$(openssl x509 -noout -fingerprint -sha256 -in "$CA_SRC" | cut -d= -f2)
+        CA_SUBJECT=$(openssl x509 -noout -subject -nameopt oneline -in "$CA_SRC" | sed 's/^subject= *//')
+    fi
+
+    # update-ca-certificates only reads *.crt; the name is otherwise kept so a
+    # re-run with the same certificate lands on the same file.
+    CA_NAME=$(printf '%s' "${CA_NAME%.*}" | tr -c 'A-Za-z0-9._-' '_')
+    [ -n "$CA_NAME" ] || CA_NAME=starfish-ca
+fi
 
 printf '  controller  %s\n' "$CONTROLLER_URL"
 printf '  agent key   %s\n' "${AGENT_KEY:0:4}············"
+
+# Trusting a CA is the one step here that hands out real power, so what is
+# about to be trusted is shown in a form that can be checked against the CA.
+if [ -n "$CA_SRC" ]; then
+    printf '  CA          %s\n' "$CA_CERT"
+    [ -z "${CA_SUBJECT:-}" ] || printf '  subject     %s\n' "$CA_SUBJECT"
+    [ -z "${CA_FINGERPRINT:-}" ] || printf '  SHA-256     %s\n' "$CA_FINGERPRINT"
+fi
 
 # --- the service account ----------------------------------------------------
 
@@ -224,8 +292,15 @@ else
     changed "$HELPER_DIR"
 fi
 
+# A new agent binary needs the service restarting to take effect; a new helper
+# does not, because the agent starts it afresh for every sync.
 install_file "$SCRIPT_DIR/starfish-sync" "$HELPER_BIN" 0755 root root || true
-install_file "$SCRIPT_DIR/starfish-agent" "$AGENT_BIN" 0755 root root || true
+
+if install_file "$SCRIPT_DIR/starfish-agent" "$AGENT_BIN" 0755 root root; then
+    bin_changed=1
+else
+    bin_changed=0
+fi
 
 # --- the sudo rule ----------------------------------------------------------
 
@@ -255,12 +330,12 @@ install_sudoers "$SCRIPT_DIR/starfish-sudoers" "$SUDOERS_GRANT"
 
 # --- the internal CA --------------------------------------------------------
 
-if [ -n "$CA_CERT" ]; then
+if [ -n "$CA_SRC" ]; then
     info "Certificate authority"
 
-    ca_dest="/usr/local/share/ca-certificates/$(basename "${CA_CERT%.*}").crt"
+    ca_dest="/usr/local/share/ca-certificates/$CA_NAME.crt"
 
-    if install_file "$CA_CERT" "$ca_dest" 0644 root root; then
+    if install_file "$CA_SRC" "$ca_dest" 0644 root root; then
         update-ca-certificates > /dev/null
         changed "system trust store"
     fi
@@ -305,10 +380,11 @@ else
     changed "starfish-agent enabled"
 fi
 
-# Restarted only when something it reads actually changed, so a re-run on a
-# healthy host does not interrupt it.  `restart` rather than `start` because on
+# Restarted only when something it reads or runs actually changed, so a re-run
+# on a healthy host does not interrupt it, and an upgrade does not leave the
+# old binary running.  `restart` rather than `start` because on
 # a re-run the service is already up with the previous configuration.
-if [ "$conf_changed" -eq 1 ] || [ "$unit_changed" -eq 1 ] \
+if [ "$conf_changed" -eq 1 ] || [ "$unit_changed" -eq 1 ] || [ "$bin_changed" -eq 1 ] \
     || ! systemctl is-active --quiet starfish-agent; then
     systemctl restart starfish-agent
     changed "starfish-agent (re)started"

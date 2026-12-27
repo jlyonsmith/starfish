@@ -1,0 +1,38 @@
+#!/bin/sh
+# install-controller.sh copies everything out of /usr/lib/starfish-controller,
+# so dpkg does not know about those copies; they are removed here.
+#
+# The database is never touched, removed or purged: not the SQLite file in
+# /var/lib/starfish, and not the PostgreSQL database or its roles.  Neither is
+# the starfishd account or the admin socket group.
+#
+# Purging also removes the configuration and /etc/starfish, which holds the
+# database passwords and any TLS files copied there.  A later install generates
+# new passwords and sets the PostgreSQL roles to them, so that converges.
+set -e
+
+case "$1" in
+    remove|purge)
+        rm -f /usr/local/bin/starfishd \
+            /usr/local/bin/starfish-admin \
+            /etc/systemd/system/starfishd.service \
+            /etc/tmpfiles.d/starfishd.conf \
+            /etc/systemd/system/starfishd.service.d/postgresql.conf \
+            /etc/systemd/system/starfishd.service.d/admin-group.conf
+        rmdir /etc/systemd/system/starfishd.service.d 2> /dev/null || true
+
+        # Made by tmpfiles, and only a link, so it is removed only if it is one.
+        [ ! -L /run/starfishd.sock ] || rm -f /run/starfishd.sock
+
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+esac
+
+if [ "$1" = "purge" ]; then
+    rm -f /etc/starfishd.conf
+    rm -rf /etc/starfish
+fi
+
+exit 0

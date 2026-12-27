@@ -31,37 +31,49 @@ flowchart LR
 
 ## Installing
 
-Each release publishes versioned `.zip` files for an agent and a controller. Currently, the targets  `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu` are supported.
+Each release publishes a `.deb` package for the agent and one for the controller, for Ubuntu and Debian on `aarch64` and `x86_64`, named `starfish-<agent|controller>-<version>-<arch>.deb`. `uname -m` prints the architecture in the form the names use.
 
-Install the controller first. Set `VERSION` and `TUPLE` env variables, e.g. `v1.0.0` and  `aarch64-unknown-linux-gnu`.
-
-Then:
+Install the controller first:
 
 ```bash
-curl -L -O "https://github.com/jlyonsmith/starfish/releases/download/$VERSION/starfish-controller-$VERSION-$TUPLE.zip"
-unzip "starfish-controller-$VERSION-$TUPLE.zip"
-cd "starfish-controller-$VERSION-$TUPLE"
-sudo ./install-controller.sh
+VERSION=v1.0.0
+curl -fsSLO "https://github.com/jlyonsmith/starfish/releases/download/$VERSION/starfish-controller-$VERSION-$(uname -m).deb"
+sudo apt install "./starfish-controller-$VERSION-$(uname -m).deb"
 ```
 
-The script will ask whether to use PostgreSQL or SQLite (`--sqlite` chooses SQLite without asking; see [Using SQLite](#using-sqlite) for what that gives up). For PostgreSQL it will ask for the server details, TLS certificate and key, create a database if it is missing, apply the database schema, apply the necessary database roles, create a service account `starfishd`, and start the controller under `systemd`.
+The package unpacks the binaries, the deployment files and `install-controller.sh` into `/usr/lib/starfish-controller`, and its post-install step runs that script. The script will ask whether to use PostgreSQL or SQLite (`--sqlite` chooses SQLite without asking; see [Using SQLite](#using-sqlite) for what that gives up). For PostgreSQL it will ask for the server details, TLS certificate and key, create a database if it is missing, apply the database schema, apply the necessary database roles, create a service account `starfishd`, and start the controller under `systemd`.
 
-Passwords for the `starfish_owner` and `starfishd` roles will be automatically generated, and written to `/etc/starfish/owner.password` and `/etc/starfish/db.password` at mode `0600`. The script also asks about a TLS certificate to enable secure WebSockets, and the access group for the admin socket (which is optional).
+Passwords for the `starfish_owner` and `starfishd` roles will be automatically generated, and written to `/etc/starfish/owner.password` and `/etc/starfish/db.password` at mode `0600`. The script also asks about a TLS certificate to enable secure WebSockets, and the access group for the admin socket (which is optional). The certificate and key must be local files.
 
-Run `starfish-admin host add` to add a host.  Then install the agent on the host (you'll need the key the `add` operation printed).  Set `VERSION` and `TUPLE` as above (make sure they match):
+Run `starfish-admin host add` to add a host.  Then install the agent on the host (you'll need the key the `add` operation printed), using the same `VERSION`:
 
 ```sh
-curl -L -O "https://github.com/jlyonsmith/starfish/releases/download/$VERSION/starfish-agent-$VERSION-$TUPLE.zip"
-unzip starfish-agent-v0.1.0-aarch64-unknown-linux-gnu.zip
-cd starfish-agent-v0.1.0-aarch64-unknown-linux-gnu
-sudo ./install-agent.sh
+curl -fsSLO "https://github.com/jlyonsmith/starfish/releases/download/$VERSION/starfish-agent-$VERSION-$(uname -m).deb"
+sudo apt install "./starfish-agent-$VERSION-$(uname -m).deb"
 ```
 
-This script will ask for the controller URL and the agent key, and install the service account, the privileged helper, the sudo rule and the unit. For a `wss://` controller using an internal CA, you'll be asked to install the CA's root certificate. Without the agent cannot connect to the controller.  Certbot installations don't need to do this.
+This runs `/usr/lib/starfish-agent/install-agent.sh`, which will ask for the controller URL and the agent key, and install the service account, the privileged helper, the sudo rule and the unit. For a `wss://` controller using an internal CA, you'll be asked for the CA's root certificate, as a local file or an `https://` URL; see [TLS on the Agent](#tls-on-the-agent). Without it the agent cannot connect to the controller.  Certbot installations don't need to do this.
 
-Both all install scripts are safe to run again. Everything is compared before it is written, so a second run on a correctly configured host reports that nothing changed and does not restart the service.
+Both install scripts are safe to run again. Everything is compared before it is written, so a second run on a correctly configured host reports that nothing changed and does not restart the service. A new binary does restart it, which is how an upgrade takes effect.
 
-You can supply flags to each of the scripts for unattended installs. `--help` lists them `--non-interactive` never prompts. Values already in the configuration file are used as defaults, so a re-run with no arguments repairs an installation without changing it.
+The post-install step decides how to run the script:
+
+- **Upgrading**, or reinstalling over an existing configuration, runs it with `--non-interactive`, so the existing settings are kept and nothing is asked.
+- **A first install from a terminal** runs it interactively.
+- **A first install with no terminal**, such as under `DEBIAN_FRONTEND=noninteractive`, cannot ask anything, so it only unpacks and tells you to run the script yourself.
+
+For an unattended first install, pass the script's options in `STARFISH_INSTALL_ARGS`. They are split on whitespace, and `dpkg` runs the script from `/`, so give any file in them as an absolute path:
+
+```sh
+sudo STARFISH_INSTALL_ARGS="--controller-url wss://starfish.example.com:9600 --agent-key <key> --ca-cert https://pki.example.com/root.pem" \
+    apt install "./starfish-agent-$VERSION-$(uname -m).deb"
+```
+
+You can also run either script directly at any time, from any directory, e.g. `sudo /usr/lib/starfish-agent/install-agent.sh --ca-cert ./root.pem`. `--help` lists the flags, and `--non-interactive` never prompts. Values already in the configuration file are used as defaults, so a re-run with no arguments repairs an installation without changing it.
+
+A failed installer does not fail the package, because `dpkg` would then leave it half configured; fix what it reports and run the script again.
+
+Removing a package stops and disables its service and deletes everything the script copied out of `/usr/lib`: the binaries, the unit, and for the agent the sudo rules, so managed users lose `sudo` too. Purging also deletes the configuration, and for the controller `/etc/starfish`. Service accounts, groups, installed CA certificates, managed user accounts and the database itself are always left alone.
 
 ## Administration
 
@@ -84,7 +96,7 @@ systemctl reload-or-restart starfishd
 
 ### TLS on the Agent
 
-Agents verify the controller against the **system trust store**. For a certificate signed by an internal CA, you can upload the CA certificate to each host and give the location of the file when prompted, and the script will install it for you. You can ignore this for public certificates or if you already have the certificate installed.  `SSL_CERT_FILE`, but this is mostly just useful for testing.
+Agents verify the controller against the **system trust store**. For a certificate signed by an internal CA, give `install-agent.sh` the CA's root certificate with `--ca-cert`, or when prompted, and the script will install it into `/usr/local/share/ca-certificates`. It can be a PEM file on the host, or an `https://` URL to download it from. Redirects are followed, as a CDN such as Cloudflare may use, but only to other `https://` addresses. A download that is not a PEM certificate, such as a challenge page served in its place, is refused. The script prints the certificate's subject and SHA-256 fingerprint before trusting it, so you can check them against the CA. You can ignore this for public certificates or if you already have the certificate installed.  `SSL_CERT_FILE`, but this is mostly just useful for testing.
 
 ### Configuration
 
@@ -337,7 +349,7 @@ just test-all       # all of them
 
 Any Docker will do; it is developed against [colima](https://github.com/abiosoft/colima). The image builds the Linux binaries in a `rust` stage, because cross compiling from macOS needs a linker that is not installed by default. The first build takes a few minutes; afterwards a cargo cache mount keeps it quick.
 
-**`test-systemd`** goes one step further, into a [Lima](https://lima-vm.io) VM running real Ubuntu with real systemd. It runs `scripts/install-agent.sh` — the same script the release archive ships, so the installer cannot drift from what it is meant to do — runs the controller on the Mac, and then checks that the unit starts, that the agent is unprivileged inside its sandbox, and that a real account appears in the VM. That last part exercises the whole chain at once: systemd sandbox, agent, sudo, helper, `useradd`.
+**`test-systemd`** goes one step further, into a [Lima](https://lima-vm.io) VM running real Ubuntu with real systemd. It runs `scripts/install-agent.sh` — the same script the agent package ships and runs, so the installer cannot drift from what it is meant to do — runs the controller on the Mac, and then checks that the unit starts, that the agent is unprivileged inside its sandbox, and that a real account appears in the VM. That last part exercises the whole chain at once: systemd sandbox, agent, sudo, helper, `useradd`.
 
 It also pins the three sandbox settings that must stay *off*. The helper is a child of the agent's unit and inherits its mount namespace, so `ProtectHome=yes`, `ProtectSystem=strict` and `NoNewPrivileges=yes` each look like an improvement and each silently break account management.
 
@@ -354,13 +366,13 @@ just build-linux-amd64    # x86_64-unknown-linux-gnu, in Docker
 just build-all            # all three
 
 just release              # version, test, tag, push, build
-just bundle               # the four archives, into scratch/publish
+just bundle               # the four .deb packages, into scratch/publish
 just publish              # upload them to a draft GitHub release
 ```
 
-The two Linux targets build inside `docker/Dockerfile.build` on a local Colima VM; `aarch64-apple-darwin` is a plain native build, because cross compiling to Darwin would need the macOS SDK in the container.
+The two Linux targets build inside `docker/Dockerfile.build` on a local Colima VM, and so do the packages, because macOS has no `dpkg-deb`; `aarch64-apple-darwin` is a plain native build, because cross compiling to Darwin would need the macOS SDK in the container.
 
-`just publish` leaves the release a **draft**, with placeholder notes. Write the notes on GitHub and publish it there. Running it again re-uploads the archives over the existing ones, so a rebuild can be pushed to a draft that is already open.
+`just publish` leaves the release a **draft**, with placeholder notes. Write the notes on GitHub and publish it there. Running it again re-uploads the packages over the existing ones, so a rebuild can be pushed to a draft that is already open.
 
 ## Known limitations
 

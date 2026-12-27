@@ -14,6 +14,9 @@
 #   starfishd  starfish-admin  starfishd.service  starfishd.tmpfiles
 #   roles.sql  install-controller.sh
 #
+# The .deb packages stage them that way in /usr/lib/starfish-controller and run
+# this script from there as their postinst.
+#
 # Safe to run again.  Everything is compared before it is written, the database
 # is created only if it is missing, and roles.sql converges rather than failing
 # on roles that already exist.
@@ -378,7 +381,10 @@ fi
 
 info "Binaries"
 
-install_file "$SCRIPT_DIR/starfishd" "$CTL_BIN" 0755 root root || true
+# A new controller binary needs the service restarting to take effect; the
+# admin tool is run fresh every time.
+bin_changed=0
+install_file "$SCRIPT_DIR/starfishd" "$CTL_BIN" 0755 root root && bin_changed=1 || true
 install_file "$SCRIPT_DIR/starfish-admin" "$ADMIN_BIN" 0755 root root || true
 
 # --- the database -----------------------------------------------------------
@@ -658,7 +664,7 @@ else
 fi
 
 if [ "$conf_changed" -eq 1 ] || [ "$unit_changed" -eq 1 ] \
-    || [ "$tls_changed" -eq 1 ] \
+    || [ "$tls_changed" -eq 1 ] || [ "$bin_changed" -eq 1 ] \
     || ! systemctl is-active --quiet starfishd; then
     systemctl restart starfishd
     changed "starfishd (re)started"
