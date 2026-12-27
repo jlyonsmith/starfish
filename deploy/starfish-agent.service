@@ -19,7 +19,7 @@ StartLimitIntervalSec=0
 Type=exec
 User=starfish
 Group=starfish
-ExecStart=/usr/local/bin/starfish-agent --config /etc/starfish_agent.conf
+ExecStart=/usr/local/bin/starfish-agent --config /etc/starfish/starfish_agent.conf
 Restart=always
 RestartSec=5
 

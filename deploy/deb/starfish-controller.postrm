@@ -31,8 +31,13 @@ case "$1" in
 esac
 
 if [ "$1" = "purge" ]; then
+    # Only the controller's own files: on a host that also runs an agent, its
+    # configuration is in this directory too.
+    rm -f /etc/starfish/starfishd.conf /etc/starfish/owner.password \
+        /etc/starfish/db.password /etc/starfish/server.crt /etc/starfish/server.key
+    rmdir /etc/starfish 2> /dev/null || true
+    # Left by releases up to v0.8.0, if the installer never ran to move it.
     rm -f /etc/starfishd.conf
-    rm -rf /etc/starfish
 fi
 
 exit 0

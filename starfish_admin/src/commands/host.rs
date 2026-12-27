@@ -66,7 +66,7 @@ async fn add(db: &mut Db, hostname: &str, host_group: &str, info: &str) -> anyho
     println!("Agent key: {agent_key}");
     println!();
     println!(
-        "Put this in the host's /etc/starfish_agent.conf as `agent_key`. It is shown again by `starfish-admin host show {hostname}`."
+        "Put this in the host's /etc/starfish/starfish_agent.conf as `agent_key`. It is shown again by `starfish-admin host show {hostname}`."
     );
 
     Ok(())

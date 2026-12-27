@@ -27,7 +27,11 @@ case "$1" in
 esac
 
 if [ "$1" = "purge" ]; then
+    rm -f /etc/starfish/starfish_agent.conf
+    # Left by releases up to v0.8.0, if the installer never ran to move it.
     rm -f /etc/starfish_agent.conf
+    # Only once the controller's files, on a host that has both, are gone too.
+    rmdir /etc/starfish 2> /dev/null || true
 fi
 
 exit 0

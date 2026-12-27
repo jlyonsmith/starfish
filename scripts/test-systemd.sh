@@ -91,7 +91,7 @@ VM_HOSTNAME=$(limactl shell "$VM" hostname)
 admin host add "$VM_HOSTNAME" --host-group web > /dev/null
 AGENT_KEY=$(admin host show "$VM_HOSTNAME" | tail -n +3 | sd '\|' '' | awk '{ print $3 }')
 # An empty key here would reach the installer, which falls back to whatever
-# /etc/starfish_agent.conf already holds, and the run would fail much later as
+# /etc/starfish/starfish_agent.conf already holds, and the run would fail much later as
 # an agent the controller will not authenticate.
 [ -n "$AGENT_KEY" ] || fail "no agent key in the output of \`host show\`"
 

@@ -26,7 +26,10 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CTL_BIN=/usr/local/bin/starfishd
 ADMIN_BIN=/usr/local/bin/starfish-admin
 ETC_DIR=/etc/starfish
-CONF=/etc/starfishd.conf
+CONF="$ETC_DIR/starfishd.conf"
+# Where releases up to v0.8.0 put it.  Read when CONF does not exist yet, and
+# removed once CONF has been written, so an upgrade moves it.
+LEGACY_CONF=/etc/starfishd.conf
 UNIT=/etc/systemd/system/starfishd.service
 DROPIN_DIR=/etc/systemd/system/starfishd.service.d
 TMPFILES=/etc/tmpfiles.d/starfishd.conf
@@ -83,7 +86,7 @@ Usage: install-controller.sh [options]
   --non-interactive        never prompt; use defaults and fail if one is missing
   -h, --help               this message
 
-Values already in /etc/starfishd.conf are reused when a flag is omitted, so a
+Values already in /etc/starfish/starfishd.conf are reused when a flag is omitted, so a
 re-run with no arguments repairs an installation without changing it.
 EOF
 }
@@ -351,8 +354,13 @@ info "Configuration"
 # no-op rather than a reset.  `sql_server` is the old name for `database_url`,
 # still read so an older installation is picked up; it is rewritten under the
 # new name.
-EXISTING_URL=$(conf_value database_url "$CONF")
-[ -n "$EXISTING_URL" ] || EXISTING_URL=$(conf_value sql_server "$CONF")
+# The configuration the existing values come from: the current one, or one
+# left at the old path by an earlier release.
+CONF_IN=$CONF
+[ -f "$CONF_IN" ] || [ ! -f "$LEGACY_CONF" ] || CONF_IN=$LEGACY_CONF
+
+EXISTING_URL=$(conf_value database_url "$CONF_IN")
+[ -n "$EXISTING_URL" ] || EXISTING_URL=$(conf_value sql_server "$CONF_IN")
 
 case $EXISTING_URL in
     sqlite:*)
@@ -397,11 +405,11 @@ if [ -n "$EXISTING_URL" ]; then
     [ -n "$SQL_DATABASE" ] || SQL_DATABASE=${dbpart%%\?*}
 fi
 
-[ -n "$LISTEN" ] || LISTEN=$(conf_value listen "$CONF")
-[ -n "$TLS_CERT" ] || TLS_CERT=$(conf_value tls_cert "$CONF")
-[ -n "$TLS_KEY" ] || TLS_KEY=$(conf_value tls_key "$CONF")
-[ -n "$ADMIN_GROUP" ] || ADMIN_GROUP=$(conf_value admin_socket_group "$CONF")
-[ -n "$LOG_LEVEL" ] || LOG_LEVEL=$(conf_value log_level "$CONF")
+[ -n "$LISTEN" ] || LISTEN=$(conf_value listen "$CONF_IN")
+[ -n "$TLS_CERT" ] || TLS_CERT=$(conf_value tls_cert "$CONF_IN")
+[ -n "$TLS_KEY" ] || TLS_KEY=$(conf_value tls_key "$CONF_IN")
+[ -n "$ADMIN_GROUP" ] || ADMIN_GROUP=$(conf_value admin_socket_group "$CONF_IN")
+[ -n "$LOG_LEVEL" ] || LOG_LEVEL=$(conf_value log_level "$CONF_IN")
 
 if [ "$DB_KIND" = "postgresql" ]; then
     [ -n "$SQL_HOST" ] || prompt SQL_HOST "PostgreSQL server address" localhost
@@ -508,10 +516,13 @@ fi
 
 # Holds the password files, so it is readable by the service account and root
 # and nobody else.
-if [ -d "$ETC_DIR" ] && [ "$(stat -c '%U:%G %a' "$ETC_DIR")" = "root:$SERVICE_USER 750" ]; then
+# Shared with the agent's configuration on a host that runs both, so the
+# directory is open and every file in it is protected by its own mode: the
+# passwords 0600, the key and the configuration 0640 to the service account.
+if [ -d "$ETC_DIR" ] && [ "$(stat -c '%U:%G %a' "$ETC_DIR")" = "root:root 755" ]; then
     same "$ETC_DIR"
 else
-    install -o root -g "$SERVICE_USER" -m 0750 -d "$ETC_DIR"
+    install -o root -g root -m 0755 -d "$ETC_DIR"
     changed "$ETC_DIR"
 fi
 
@@ -742,6 +753,12 @@ else
     conf_changed=0
 fi
 rm -f "$conf_tmp"
+
+# Its settings are in CONF now, and the unit no longer names it.
+if [ -f "$LEGACY_CONF" ]; then
+    rm -f "$LEGACY_CONF"
+    changed "$LEGACY_CONF (moved to $CONF)"
+fi
 
 # --- the unit ---------------------------------------------------------------
 

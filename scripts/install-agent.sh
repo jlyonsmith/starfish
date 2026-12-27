@@ -24,7 +24,13 @@ HELPER_DIR=/usr/local/lib/starfish
 HELPER_BIN="$HELPER_DIR/starfish-sync"
 SUDOERS=/etc/sudoers.d/starfish
 SUDOERS_GRANT=/etc/sudoers.d/starfish-sudo
-CONF=/etc/starfish_agent.conf
+# Shared with the controller's files on a host that runs both, so it is
+# root:root 0755 and every file in it is protected by its own mode.
+ETC_DIR=/etc/starfish
+CONF="$ETC_DIR/starfish_agent.conf"
+# Where releases up to v0.8.0 put it.  Read when CONF does not exist yet, and
+# removed once CONF has been written, so an upgrade moves it.
+LEGACY_CONF=/etc/starfish_agent.conf
 UNIT=/etc/systemd/system/starfish-agent.service
 SERVICE_USER=starfish
 SUDO_GROUP=starfish-sudo
@@ -49,7 +55,7 @@ Usage: install-agent.sh [options]
   --non-interactive      never prompt; fail if a required value is missing
   -h, --help             this message
 
-Values already in /etc/starfish_agent.conf are reused when a flag is omitted,
+Values already in /etc/starfish/starfish_agent.conf are reused when a flag is omitted,
 so a re-run with no arguments repairs an installation without changing it.
 EOF
 }
@@ -181,10 +187,15 @@ fi
 
 info "Configuration"
 
-[ -n "$CONTROLLER_URL" ] || CONTROLLER_URL=$(conf_value controller_url "$CONF")
-[ -n "$AGENT_KEY" ] || AGENT_KEY=$(conf_value agent_key "$CONF")
-[ -n "$HEARTBEAT_SECS" ] || HEARTBEAT_SECS=$(conf_value heartbeat_secs "$CONF")
-[ -n "$LOG_LEVEL" ] || LOG_LEVEL=$(conf_value log_level "$CONF")
+# The configuration the existing values come from: the current one, or one
+# left at the old path by an earlier release.
+CONF_IN=$CONF
+[ -f "$CONF_IN" ] || [ ! -f "$LEGACY_CONF" ] || CONF_IN=$LEGACY_CONF
+
+[ -n "$CONTROLLER_URL" ] || CONTROLLER_URL=$(conf_value controller_url "$CONF_IN")
+[ -n "$AGENT_KEY" ] || AGENT_KEY=$(conf_value agent_key "$CONF_IN")
+[ -n "$HEARTBEAT_SECS" ] || HEARTBEAT_SECS=$(conf_value heartbeat_secs "$CONF_IN")
+[ -n "$LOG_LEVEL" ] || LOG_LEVEL=$(conf_value log_level "$CONF_IN")
 
 [ -n "$CONTROLLER_URL" ] \
     || prompt CONTROLLER_URL "Controller URL, e.g. wss://starfish.example.com:9600"
@@ -381,6 +392,13 @@ fi
 
 info "Agent configuration"
 
+if [ -d "$ETC_DIR" ] && [ "$(stat -c '%U:%G %a' "$ETC_DIR")" = "root:root 755" ]; then
+    same "$ETC_DIR"
+else
+    install -o root -g root -m 0755 -d "$ETC_DIR"
+    changed "$ETC_DIR"
+fi
+
 # Holds the agent key, so it is readable by the service account and nobody
 # else.
 conf_tmp=$(mktemp)
@@ -397,6 +415,12 @@ else
     conf_changed=0
 fi
 rm -f "$conf_tmp"
+
+# Its settings are in CONF now, and the unit no longer names it.
+if [ -f "$LEGACY_CONF" ]; then
+    rm -f "$LEGACY_CONF"
+    changed "$LEGACY_CONF (moved to $CONF)"
+fi
 
 # --- the unit ---------------------------------------------------------------
 

@@ -142,7 +142,7 @@ The package runs `/usr/lib/starfish-controller/install-controller.sh`. It asks f
 - the TLS certificate and key (leave blank for `ws://`),
 - the admin group (default `starfish-admins`), whose members can run `starfish-admin refresh`. With SQLite they can also run every other `starfish-admin` command.
 
-Then it creates the `starfishd` account, the database and schema, the database roles and their passwords, the configuration in `/etc/starfishd.conf`, and starts the `starfishd` service.
+Then it creates the `starfishd` account, the database and schema, the database roles and their passwords, the configuration in `/etc/starfish/starfishd.conf`, and starts the `starfishd` service.
 
 For an unattended install, pass the options in `STARFISH_INSTALL_ARGS`, with absolute paths:
 
@@ -306,7 +306,7 @@ Starfish marks every account it manages with `STARFISH-<id>` in the last field o
 
 Each user and group succeeds or fails on its own, and the controller logs the results.
 
-### Controller configuration: `/etc/starfishd.conf`
+### Controller configuration: `/etc/starfish/starfishd.conf`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -322,7 +322,7 @@ Command line options override the file. After editing it, run `sudo systemctl re
 
 For a remote PostgreSQL the installer adds `?sslmode=verify-full&sslrootcert=system`, so the connection is encrypted and the server's certificate is checked. The driver's default, `prefer`, does neither reliably.
 
-### Agent configuration: `/etc/starfish_agent.conf`
+### Agent configuration: `/etc/starfish/starfish_agent.conf`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -372,7 +372,7 @@ Both installers are in `/usr/lib/starfish-controller` and `/usr/lib/starfish-age
 | Upgrade | Runs the installer non-interactively with the existing configuration, and restarts the service |
 | Installer fails | Prints the error. The package still counts as installed. Fix the problem and run the installer again. |
 | `apt remove` | Stops the service, and deletes the binaries, unit and, for the agent, the sudo rules. Managed users lose sudo. |
-| `apt purge` | Also deletes the configuration, and for the controller `/etc/starfish` (database passwords) |
+| `apt purge` | Also deletes that package's files in `/etc/starfish`: its configuration, and for the controller the database passwords and copied TLS files |
 
 Accounts and groups Starfish created, installed CA certificates and the database are never deleted.
 
@@ -396,14 +396,14 @@ A disconnected agent retries with a delay that doubles from 1 to 60 seconds, inc
 | Path | What |
 | --- | --- |
 | `/usr/local/bin/starfishd`, `/usr/local/bin/starfish-admin` | Controller and admin tool |
-| `/etc/starfishd.conf` | Controller configuration |
+| `/etc/starfish/starfishd.conf` | Controller configuration. Releases up to v0.8.0 put it in `/etc/starfishd.conf`; installing a newer one moves it. |
 | `/etc/starfish/` | Database passwords, and TLS files the installer copied |
 | `/var/lib/starfish/starfish.db` | SQLite database |
 | `/usr/local/bin/starfish-agent` | Agent, run as the `starfish` account |
 | `/usr/local/lib/starfish/starfish-sync` | Helper that changes the host, run as root through sudo |
 | `/etc/sudoers.d/starfish` | Lets the `starfish` account run the helper |
 | `/etc/sudoers.d/starfish-sudo` | Password-less sudo for `starfish-sudo` |
-| `/etc/starfish_agent.conf` | Agent configuration |
+| `/etc/starfish/starfish_agent.conf` | Agent configuration. Releases up to v0.8.0 put it in `/etc/starfish_agent.conf`; installing a newer one moves it. |
 | `/usr/local/share/ca-certificates/` | CA certificates the agent installer added |
 
 ### Limitations

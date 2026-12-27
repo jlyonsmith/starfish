@@ -21,7 +21,9 @@
 set -e
 
 LIB=/usr/lib/starfish-controller
-CONF=/etc/starfishd.conf
+CONF=/etc/starfish/starfishd.conf
+# Where releases up to v0.8.0 put it; an upgrade from one is an upgrade too.
+LEGACY_CONF=/etc/starfishd.conf
 INSTALLER="$LIB/install-controller.sh"
 
 [ "$1" = "configure" ] || exit 0
@@ -33,7 +35,7 @@ have_tty() {
     [ -t 0 ] && [ -t 1 ] && [ "${DEBIAN_FRONTEND:-}" != "noninteractive" ]
 }
 
-if [ -f "$CONF" ]; then
+if [ -f "$CONF" ] || [ -f "$LEGACY_CONF" ]; then
     args+=(--non-interactive)
 elif have_tty; then
     :

@@ -14,7 +14,7 @@ pub struct AgentArgs {
     #[arg(
         long = "config",
         short = 'c',
-        default_value = "/etc/starfish_agent.conf"
+        default_value = "/etc/starfish/starfish_agent.conf"
     )]
     #[serde(skip)]
     pub config_path: PathBuf,

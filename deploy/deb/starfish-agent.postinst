@@ -20,7 +20,9 @@
 set -e
 
 LIB=/usr/lib/starfish-agent
-CONF=/etc/starfish_agent.conf
+CONF=/etc/starfish/starfish_agent.conf
+# Where releases up to v0.8.0 put it; an upgrade from one is an upgrade too.
+LEGACY_CONF=/etc/starfish_agent.conf
 INSTALLER="$LIB/install-agent.sh"
 
 [ "$1" = "configure" ] || exit 0
@@ -32,7 +34,7 @@ have_tty() {
     [ -t 0 ] && [ -t 1 ] && [ "${DEBIAN_FRONTEND:-}" != "noninteractive" ]
 }
 
-if [ -f "$CONF" ]; then
+if [ -f "$CONF" ] || [ -f "$LEGACY_CONF" ]; then
     args+=(--non-interactive)
 elif have_tty; then
     :

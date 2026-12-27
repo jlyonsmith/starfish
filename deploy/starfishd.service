@@ -24,14 +24,14 @@ StartLimitIntervalSec=0
 Type=exec
 User=starfishd
 Group=starfishd
-ExecStart=/usr/local/bin/starfishd --config /etc/starfishd.conf
+ExecStart=/usr/local/bin/starfishd --config /etc/starfish/starfishd.conf
 Restart=always
 RestartSec=5
 
 # /run is root owned, so the admin socket cannot simply be created there by an
 # unprivileged process.  systemd makes this directory instead, owned by the
 # service account and emptied on every start, which also means a stale socket
-# from a killed controller can never be left behind.  /etc/starfishd.conf
+# from a killed controller can never be left behind.  The configuration
 # points admin_socket inside it, and /run/starfishd.sock is a symlink to it so
 # `starfish-admin` still works with its default.
 RuntimeDirectory=starfishd

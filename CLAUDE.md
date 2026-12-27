@@ -220,6 +220,11 @@ coverage either script has.
 - **`--ca-cert` takes a path or an `https://` URL**, downloaded with `curl --location`
   but `--proto-redir '=https'`, and checked to be PEM (a CDN challenge page is a 200).
   The TLS certificate and key for the controller are local files only.
+- **`/etc/starfish` is shared by both packages.** A host can run the controller and an
+  agent, so the directory is `root:root 0755` in both installers and every file in it is
+  protected by its own mode (passwords 0600, the key and each configuration 0640 to its
+  service account). Tightening the directory to one service account's group locks the
+  other out; each `postrm` purges only its own files and then `rmdir`s it.
 - **The controller's socket is not where its default says.** `/run` is root-only, so
   `starfishd.service` uses `RuntimeDirectory=starfishd` and the config points
   `admin_socket` at `/run/starfishd/starfishd.sock`; `deploy/starfishd.tmpfiles` symlinks
