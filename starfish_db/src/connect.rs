@@ -184,6 +184,16 @@ fn secure_sqlite_file(path: &Path) -> anyhow::Result<()> {
         {
             Ok(_) => return Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            // The file may well exist, behind a directory this user cannot
+            // enter; say who can, and why this login cannot.
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                let mut message = format!("Unable to open the SQLite database {}", path.display());
+                if let Some(hint) = crate::access::explain(path) {
+                    message.push_str("\n\n");
+                    message.push_str(&hint);
+                }
+                return Err(err).context(message);
+            }
             Err(err) => {
                 return Err(err).with_context(|| {
                     format!("Unable to create the SQLite database {}", path.display())

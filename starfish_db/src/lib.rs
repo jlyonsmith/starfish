@@ -1,5 +1,7 @@
 // Starfish Database
 
+#[cfg(unix)]
+mod access;
 mod connect;
 
 pub use connect::{Backend, connection_url, redact, sqlite_path, tls_warning};
