@@ -81,6 +81,10 @@ starfish_admin ──writes──> PostgreSQL <──reads── starfishd ─�
   turns it on. Note that a `--workspace` build — which every `just build-` recipe is —
   unifies features, so `tabled` is still compiled there and adds ~20KB to `starfishd`;
   the isolation is exact only for `cargo build -p starfishd`.
+  `access.rs` turns a permission error opening a SQLite file into advice: it finds the
+  directory or file in the way and compares the account's groups (`getgrouplist`) with
+  the process's (`getgroups`), which is the only way to tell "not in the group" from
+  "added after this login", and SSH `ControlMaster` makes the second common.
 - **`starfish_msg`** — the wire protocol, shared by everything else. Encoded as MessagePack
   with `to_vec_named`, so **fields are matched by name and adding one does not break an
   older peer** — but a new *enum variant* does, which is what took `PROTOCOL_VERSION` to 2
@@ -88,6 +92,9 @@ starfish_admin ──writes──> PostgreSQL <──reads── starfishd ─�
   alongside it, is only a field and would not have needed a bump on its own. WebSockets
   frame messages themselves; the Unix socket does not, so `frame::{read,write}` add a
   big-endian `u32` length prefix. `PROTOCOL_VERSION` is checked against the agent's `Hello`.
+  It also holds `error_chain`, used instead of `{:#}` wherever a `tokio_websockets::Error`
+  can be in the chain: that type displays an I/O or TLS error *and* returns it as its
+  source, so `{:#}` prints the message twice.
 - **`starfishd`** — the controller. `controller.rs` holds shared state (db handle, registry,
   generation counter); `agent_registry.rs` maps host id to a connected agent's `mpsc` sender
   and uses `SessionId` so a stale session cannot evict its replacement; `agent_session.rs`
@@ -95,7 +102,13 @@ starfish_admin ──writes──> PostgreSQL <──reads── starfishd ─�
   `server.rs` owns the listeners, optional TLS, and the `CancellationToken` shutdown.
 - **`starfish_agent`** — connects, applies whatever `HostConfig` arrives, heartbeats on a
   timer, reconnects with a 1→60s doubling backoff. It never touches the database and never
-  changes the host itself.
+  changes the host itself. It **dials the controller itself** (`agent::dial`), trying every
+  resolved address with a 10s timeout, then hands the stream to `Connector::wrap` and
+  `ClientBuilder::connect_on`: `ClientBuilder::connect` tries only the first address, which
+  failed outright for a name with an IPv6 address the controller was not listening on.
+  The first heartbeat goes **straight after the `Hello`**, because the controller records
+  contact (`contacted_at`, `next_heartbeat_at`) only from heartbeats; skipping it left a
+  fresh connection showing `Never` or `Overdue` for a whole interval.
 - **`starfish_sync`** — the privileged helper. Reads a `HostConfig` on stdin, writes a
   `SyncReport` on stdout, takes **no arguments**.
 - **`starfish_admin`** — the CLI. Talks to the database directly for everything except
