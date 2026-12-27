@@ -137,12 +137,24 @@ impl Agent {
         applied: &mut Option<u64>,
     ) -> anyhow::Result<Outcome> {
         let url = self.config.controller_url.as_str();
-
-        let (mut ws, _response) = ClientBuilder::new()
+        let builder = ClientBuilder::new()
             .uri(url)
-            .with_context(|| format!("'{url}' is not a valid controller address"))?
-            .connector(connector)
-            .connect()
+            .with_context(|| format!("'{url}' is not a valid controller address"))?;
+
+        // Dialled here rather than by `ClientBuilder::connect`, which tries
+        // only the first address the name resolves to.
+        let (host, stream) = dial(&self.config.controller_url)
+            .await
+            .with_context(|| format!("Unable to connect to {url}"))?;
+
+        let stream = match self.config.controller_url.scheme() {
+            "wss" => connector.wrap(&host, stream).await,
+            _ => Connector::Plain.wrap(&host, stream).await,
+        }
+        .with_context(|| format!("Unable to connect to {url}"))?;
+
+        let (mut ws, _response) = builder
+            .connect_on(stream)
             .await
             .with_context(|| format!("Unable to connect to {url}"))?;
 
@@ -165,9 +177,11 @@ impl Agent {
         let interval = self.config.heartbeat_interval();
         let mut heartbeat = tokio::time::interval(interval);
 
-        // The first tick is immediate, and the Hello above has just told the
-        // controller we are here.
-        heartbeat.tick().await;
+        // The first tick is immediate, so a heartbeat follows the Hello at
+        // once. The Hello only says who this is; the heartbeat is what the
+        // controller records contact from and schedules the next one by, and
+        // skipping it left a fresh connection looking "Never" contacted, or
+        // overdue, for a whole interval.
 
         loop {
             tokio::select! {
@@ -410,6 +424,61 @@ async fn send(ws: &mut Socket, msg: &AgentMsg) -> anyhow::Result<()> {
         .context("Unable to send to the controller")
 }
 
+/// How long one address gets to answer before the next is tried, so one that
+/// drops packets cannot hold up the rest for the kernel's two minutes.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Connects to the controller's host, returning the name to verify its
+/// certificate against with the stream.
+///
+/// Every address the name resolves to is tried in turn, the way curl and
+/// browsers do. A name commonly has an IPv6 address the controller is not
+/// listening on, and trying only the first refused every connection.
+async fn dial(url: &url::Url) -> anyhow::Result<(String, tokio::net::TcpStream)> {
+    // `host_str` keeps the brackets around an IPv6 literal, which the
+    // resolver and the TLS server name both refuse.
+    let host = url
+        .host_str()
+        .context("The controller address has no host")?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .context("The controller address has no port")?;
+
+    let addrs: Vec<_> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .with_context(|| format!("Unable to resolve {host}"))?
+        .collect();
+
+    Ok((host, dial_any(&addrs).await?))
+}
+
+/// The first of `addrs` to accept a connection, or an error naming why each
+/// one did not.
+async fn dial_any(addrs: &[std::net::SocketAddr]) -> anyhow::Result<tokio::net::TcpStream> {
+    let mut failures = Vec::new();
+
+    for addr in addrs {
+        match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                if !failures.is_empty() {
+                    log::debug!("Connected to {addr} after: {}", failures.join("; "));
+                }
+                return Ok(stream);
+            }
+            Ok(Err(err)) => failures.push(format!("{addr}: {err}")),
+            Err(_) => failures.push(format!("{addr}: no answer in {CONNECT_TIMEOUT:?}")),
+        }
+    }
+
+    if failures.is_empty() {
+        bail!("the name resolves to no addresses");
+    }
+    bail!("{}", failures.join("; "))
+}
+
 /// What the agent calls itself when it cannot read the host's name.
 const UNKNOWN_HOSTNAME: &str = "unknown";
 
@@ -427,4 +496,38 @@ fn hostname() -> Option<String> {
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
         .filter(|hostname| !hostname.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn moves_on_from_an_address_that_refuses() {
+        // A port that was just free, so nothing is listening on it.
+        let refused = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = listener.local_addr().unwrap();
+
+        let stream = dial_any(&[refused, open]).await.unwrap();
+
+        assert_eq!(stream.peer_addr().unwrap(), open);
+    }
+
+    #[tokio::test]
+    async fn names_every_address_that_failed() {
+        let refused = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+
+        let err = dial_any(&[refused, refused]).await.unwrap_err().to_string();
+
+        assert_eq!(err.matches(&refused.to_string()).count(), 2, "{err}");
+    }
 }
